@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
@@ -59,8 +59,8 @@ pub enum HotkeyEvent {
     StartConfirmed,
     Stop,
     Cancel,
-    #[allow(dead_code)]
     TapIgnored,
+    Retry,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,9 +119,13 @@ pub fn get_presets_list() -> Vec<HotkeyPresetInfo> {
 }
 
 pub fn matches_preset(preset_id: u8, pressed: &HashSet<u32>) -> bool {
-    let has_alt = pressed.contains(&VK_LMENU) || pressed.contains(&VK_RMENU) || pressed.contains(&VK_MENU);
-    let has_ctrl = pressed.contains(&VK_LCONTROL) || pressed.contains(&VK_RCONTROL) || pressed.contains(&VK_CONTROL);
-    let has_shift = pressed.contains(&VK_LSHIFT) || pressed.contains(&VK_RSHIFT) || pressed.contains(&VK_SHIFT);
+    let has_alt =
+        pressed.contains(&VK_LMENU) || pressed.contains(&VK_RMENU) || pressed.contains(&VK_MENU);
+    let has_ctrl = pressed.contains(&VK_LCONTROL)
+        || pressed.contains(&VK_RCONTROL)
+        || pressed.contains(&VK_CONTROL);
+    let has_shift =
+        pressed.contains(&VK_LSHIFT) || pressed.contains(&VK_RSHIFT) || pressed.contains(&VK_SHIFT);
     let has_space = pressed.contains(&VK_SPACE);
     let has_ralt = pressed.contains(&VK_RMENU);
 
@@ -136,7 +140,8 @@ pub fn matches_preset(preset_id: u8, pressed: &HashSet<u32>) -> bool {
     }
 }
 
-pub fn preset_contains_vk(preset_id: u8, vk: u32) -> bool {
+#[cfg(test)]
+fn preset_contains_vk(preset_id: u8, vk: u32) -> bool {
     let is_alt = vk == VK_LMENU || vk == VK_RMENU || vk == VK_MENU;
     let is_ctrl = vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_CONTROL;
     let is_shift = vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_SHIFT;
@@ -195,8 +200,7 @@ pub struct HookSharedState {
     pub candidate_start: Option<Instant>,
     pub candidate_seq: u64,
     pub min_hold_time: Duration,
-    pub last_toggle_time: Instant,
-    pub is_toggle_session: bool,
+    pending_config: Option<(ActivationMode, u8, Duration)>,
     pub event_tx: Sender<HotkeyEvent>,
 }
 
@@ -205,11 +209,7 @@ static HOOK_HANDLE: Mutex<Option<usize>> = Mutex::new(None);
 static HOOK_TID: AtomicU32 = AtomicU32::new(0);
 static IS_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-pub struct HotkeyManager {
-    mode: Arc<Mutex<ActivationMode>>,
-    preset_id: Arc<Mutex<u8>>,
-    min_hold_ms: Arc<Mutex<u32>>,
-}
+pub struct HotkeyManager;
 
 impl HotkeyManager {
     pub fn new(
@@ -217,33 +217,19 @@ impl HotkeyManager {
         preset_id: u8,
         min_hold_ms: u32,
     ) -> (Self, Receiver<HotkeyEvent>) {
-        let (tx, rx) = channel::<HotkeyEvent>();
-        let clamped = preset_id.min(5);
-
-        {
-            let mut lock = HOOK_STATE.lock().unwrap();
-            *lock = Some(HookSharedState {
-                mode,
-                preset_id: clamped,
-                engine_state: EngineState::Idle,
-                pressed_keys: HashSet::new(),
-                candidate_start: None,
-                candidate_seq: 0,
-                min_hold_time: Duration::from_millis(min_hold_ms as u64),
-                last_toggle_time: Instant::now() - Duration::from_secs(2),
-                is_toggle_session: false,
-                event_tx: tx,
-            });
-        }
-
-        (
-            Self {
-                mode: Arc::new(Mutex::new(mode)),
-                preset_id: Arc::new(Mutex::new(clamped)),
-                min_hold_ms: Arc::new(Mutex::new(min_hold_ms)),
-            },
-            rx,
-        )
+        let (event_tx, rx) = channel();
+        *HOOK_STATE.lock().unwrap() = Some(HookSharedState {
+            mode,
+            preset_id: preset_id.min(5),
+            engine_state: EngineState::Idle,
+            pressed_keys: HashSet::new(),
+            candidate_start: None,
+            candidate_seq: 0,
+            min_hold_time: Duration::from_millis(min_hold_ms.into()),
+            pending_config: None,
+            event_tx,
+        });
+        (Self, rx)
     }
 
     pub fn start(&self) {
@@ -251,97 +237,111 @@ impl HotkeyManager {
         start_watchdog_thread();
     }
 
-    pub fn set_mode(&self, new_mode: ActivationMode) {
-        *self.mode.lock().unwrap() = new_mode;
-        let mut lock = HOOK_STATE.lock().unwrap();
-        if let Some(s) = lock.as_mut() {
-            s.mode = new_mode;
-            s.engine_state = EngineState::Idle;
-            s.is_toggle_session = false;
-            s.pressed_keys.clear();
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn get_mode(&self) -> ActivationMode {
-        *self.mode.lock().unwrap()
-    }
-
-    pub fn update_preset(&self, preset_id: u8, min_ms: u32) {
-        let clamped = preset_id.min(5);
-        *self.preset_id.lock().unwrap() = clamped;
-        *self.min_hold_ms.lock().unwrap() = min_ms;
-        let mut lock = HOOK_STATE.lock().unwrap();
-        if let Some(s) = lock.as_mut() {
-            s.preset_id = clamped;
-            s.min_hold_time = Duration::from_millis(min_ms as u64);
-            s.engine_state = EngineState::Idle;
-            s.is_toggle_session = false;
-            s.pressed_keys.clear();
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn update_combos(&self, hold_str: &str, _toggle_str: &str, min_ms: u32) {
-        let preset_id = match hold_str.to_lowercase().as_str() {
-            s if s.contains("space") && s.contains("ctrl") && s.contains("alt") => 4,
-            s if s.contains("space") && s.contains("alt") => 0,
-            s if s.contains("space") && s.contains("ctrl") => 5,
-            s if s.contains("ralt") || s.contains("right alt") => 3,
-            s if s.contains("ctrl") && s.contains("shift") => 2,
-            _ => 1,
-        };
-        self.update_preset(preset_id, min_ms);
-    }
-
-    pub fn set_engine_state(&self, state: EngineState) {
-        let mut lock = HOOK_STATE.lock().unwrap();
-        if let Some(s) = lock.as_mut() {
-            s.engine_state = state;
-            if state == EngineState::Idle {
-                s.candidate_start = None;
-                s.is_toggle_session = false;
-                s.candidate_seq = s.candidate_seq.wrapping_add(1);
-
-                // Synchronize pressed keys with physical hardware state
-                s.pressed_keys.retain(|&vk| {
-                    let st = unsafe { GetAsyncKeyState(vk as i32) };
-                    (st as u16 & 0x8000) != 0
-                });
-
-                // If user is actively holding the combo right when processing finishes, transition smoothly
-                if s.mode == ActivationMode::Hold && matches_preset(s.preset_id, &s.pressed_keys) {
-                    s.engine_state = EngineState::CandidateHold;
-                    s.candidate_start = Some(Instant::now());
-                    let my_seq = s.candidate_seq;
-                    let _ = s.event_tx.send(HotkeyEvent::StartCandidate);
-
-                    let min_hold = s.min_hold_time;
-                    thread::spawn(move || {
-                        thread::sleep(min_hold);
-                        if let Ok(mut lock) = HOOK_STATE.lock() {
-                            if let Some(s) = lock.as_mut() {
-                                if s.candidate_seq == my_seq
-                                    && s.engine_state == EngineState::CandidateHold
-                                {
-                                    s.engine_state = EngineState::Recording;
-                                    let _ = s.event_tx.send(HotkeyEvent::StartConfirmed);
-                                }
-                            }
-                        }
-                    });
-                }
+    pub fn configure(&self, mode: ActivationMode, preset: u8, min_ms: u32) {
+        if let Some(s) = HOOK_STATE.lock().unwrap().as_mut() {
+            let config = (mode, preset.min(5), Duration::from_millis(min_ms.into()));
+            if s.engine_state == EngineState::Idle {
+                (s.mode, s.preset_id, s.min_hold_time) = config;
+            } else {
+                s.pending_config = Some(config);
             }
         }
     }
 
-    #[allow(dead_code)]
-    pub fn get_engine_state(&self) -> EngineState {
-        let lock = HOOK_STATE.lock().unwrap();
-        lock.as_ref()
-            .map(|s| s.engine_state)
-            .unwrap_or(EngineState::Idle)
+    /// Called on the audio thread: enqueue only, never call recorder.stop() here.
+    pub fn force_stop(&self) {
+        if let Some(s) = HOOK_STATE.lock().unwrap().as_mut() {
+            stop_recording(s);
+        }
     }
+
+    pub fn request_cancel(&self) -> bool {
+        HOOK_STATE
+            .lock()
+            .unwrap()
+            .as_mut()
+            .is_some_and(cancel_active)
+    }
+
+    pub fn request_retry(&self) {
+        if let Some(s) = HOOK_STATE.lock().unwrap().as_mut() {
+            if s.engine_state == EngineState::Idle {
+                enqueue_terminal(s, HotkeyEvent::Retry);
+            }
+        }
+    }
+
+    pub fn finish(&self) {
+        if let Some(s) = HOOK_STATE.lock().unwrap().as_mut() {
+            finish_session(s);
+        }
+    }
+
+    pub fn start_failed(&self) {
+        if let Some(s) = HOOK_STATE.lock().unwrap().as_mut() {
+            // A terminal event may already be queued; let the worker consume it first.
+            if s.engine_state != EngineState::Processing {
+                finish_session(s);
+            }
+        }
+    }
+}
+
+fn finish_session(s: &mut HookSharedState) {
+    s.engine_state = EngineState::Idle;
+    s.candidate_start = None;
+    s.candidate_seq = s.candidate_seq.wrapping_add(1);
+    if let Some(config) = s.pending_config.take() {
+        (s.mode, s.preset_id, s.min_hold_time) = config;
+    }
+    // Keep the pressed chord latched until release. Finishing or auto-stopping
+    // must not start a second recording on the same press (including auto-repeat).
+}
+
+fn enqueue_terminal(s: &mut HookSharedState, event: HotkeyEvent) {
+    s.engine_state = EngineState::Processing;
+    s.candidate_start = None;
+    s.candidate_seq = s.candidate_seq.wrapping_add(1);
+    let _ = s.event_tx.send(event);
+}
+
+fn stop_recording(s: &mut HookSharedState) {
+    if s.engine_state == EngineState::Recording {
+        enqueue_terminal(s, HotkeyEvent::Stop);
+    }
+}
+
+fn cancel_active(s: &mut HookSharedState) -> bool {
+    match s.engine_state {
+        EngineState::CandidateHold => enqueue_terminal(s, HotkeyEvent::TapIgnored),
+        EngineState::Recording => enqueue_terminal(s, HotkeyEvent::Cancel),
+        _ => return false,
+    }
+    true
+}
+
+fn release_hold(s: &mut HookSharedState) {
+    if s.mode != ActivationMode::Hold {
+        return;
+    }
+    if s.engine_state == EngineState::CandidateHold {
+        if s.candidate_start
+            .is_some_and(|t| t.elapsed() >= s.min_hold_time)
+        {
+            // The release beat the confirmation thread. Still show the pill before Stop.
+            confirm_candidate(s);
+        } else {
+            enqueue_terminal(s, HotkeyEvent::TapIgnored);
+            return;
+        }
+    }
+    stop_recording(s);
+}
+
+fn confirm_candidate(s: &mut HookSharedState) {
+    s.engine_state = EngineState::Recording;
+    s.candidate_start = None;
+    let _ = s.event_tx.send(HotkeyEvent::StartConfirmed);
 }
 
 fn start_hook_worker() {
@@ -354,18 +354,14 @@ fn start_hook_worker() {
             Err(_) => HINSTANCE(std::ptr::null_mut()),
         };
 
-        let hook: HHOOK = match SetWindowsHookExW(
-            WH_KEYBOARD_LL,
-            Some(low_level_keyboard_proc),
-            hinstance,
-            0,
-        ) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("[Spitit Hook] Failed to set hook: {e}");
-                return;
-            }
-        };
+        let hook: HHOOK =
+            match SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), hinstance, 0) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("[Spitit Hook] Failed to set hook: {e}");
+                    return;
+                }
+            };
 
         *HOOK_HANDLE.lock().unwrap() = Some(hook.0 as usize);
         IS_HOOK_INSTALLED.store(true, Ordering::SeqCst);
@@ -399,36 +395,10 @@ fn start_watchdog_thread() {
                         (st as u16 & 0x8000) != 0
                     });
 
-                    // If in Hold mode and recording or holding candidate, check physical combo state
                     if state.mode == ActivationMode::Hold
-                        && (state.engine_state == EngineState::Recording
-                            || state.engine_state == EngineState::CandidateHold)
+                        && !is_preset_physically_down(state.preset_id)
                     {
-                        let still_down = is_preset_physically_down(state.preset_id);
-                        if !still_down {
-                            if state.engine_state == EngineState::CandidateHold {
-                                let elapsed = state
-                                    .candidate_start
-                                    .map(|t| t.elapsed())
-                                    .unwrap_or_default();
-                                if elapsed >= state.min_hold_time {
-                                    state.engine_state = EngineState::Processing;
-                                    state.candidate_start = None;
-                                    state.is_toggle_session = false;
-                                    let _ = state.event_tx.send(HotkeyEvent::Stop);
-                                } else {
-                                    // Quick tap detected by watchdog: convert to toggle recording so it's not lost
-                                    state.engine_state = EngineState::Recording;
-                                    state.is_toggle_session = true;
-                                    state.candidate_start = None;
-                                    let _ = state.event_tx.send(HotkeyEvent::StartConfirmed);
-                                }
-                            } else if state.engine_state == EngineState::Recording && !state.is_toggle_session {
-                                state.engine_state = EngineState::Processing;
-                                state.candidate_start = None;
-                                let _ = state.event_tx.send(HotkeyEvent::Stop);
-                            }
-                        }
+                        release_hold(state);
                     }
                 }
             }
@@ -483,117 +453,126 @@ unsafe extern "system" fn low_level_keyboard_proc(
 }
 
 fn handle_raw_key_event(state: &mut HookSharedState, vk: u32, is_down: bool, is_up: bool) {
-    if is_down {
-        state.pressed_keys.insert(vk);
-
-        // Esc during recording cancels recording immediately
-        if vk == VK_ESCAPE
-            && (state.engine_state == EngineState::Recording
-                || state.engine_state == EngineState::CandidateHold)
-        {
-            state.engine_state = EngineState::Idle;
-            state.candidate_start = None;
-            state.is_toggle_session = false;
-            state.candidate_seq = state.candidate_seq.wrapping_add(1);
-            let _ = state.event_tx.send(HotkeyEvent::Cancel);
-            return;
-        }
-
-        // Ignore hotkey while processing
-        if state.engine_state == EngineState::Processing {
-            return;
-        }
-
-        match state.mode {
-            ActivationMode::Hold => {
-                let combo_active = matches_preset(state.preset_id, &state.pressed_keys);
-                if combo_active {
-                    if state.engine_state == EngineState::Idle {
-                        state.engine_state = EngineState::CandidateHold;
-                        state.candidate_start = Some(Instant::now());
-                        state.is_toggle_session = false;
-                        state.candidate_seq = state.candidate_seq.wrapping_add(1);
-                        let my_seq = state.candidate_seq;
-                        let _ = state.event_tx.send(HotkeyEvent::StartCandidate);
-
-                        let min_hold = state.min_hold_time;
-                        thread::spawn(move || {
-                            thread::sleep(min_hold);
-                            if let Ok(mut lock) = HOOK_STATE.lock() {
-                                if let Some(s) = lock.as_mut() {
-                                    if s.candidate_seq == my_seq
-                                        && s.engine_state == EngineState::CandidateHold
-                                    {
-                                        s.engine_state = EngineState::Recording;
-                                        let _ = s.event_tx.send(HotkeyEvent::StartConfirmed);
-                                    }
-                                }
-                            }
-                        });
-                    } else if state.engine_state == EngineState::Recording && state.is_toggle_session {
-                        // User previously tapped to start toggle recording, now pressed combo again to stop!
-                        state.engine_state = EngineState::Processing;
-                        state.candidate_start = None;
-                        state.is_toggle_session = false;
-                        let _ = state.event_tx.send(HotkeyEvent::Stop);
-                    }
-                }
-            }
-            ActivationMode::Toggle => {
-                let combo_active = matches_preset(state.preset_id, &state.pressed_keys);
-                if combo_active && state.last_toggle_time.elapsed() >= Duration::from_millis(300) {
-                    state.last_toggle_time = Instant::now();
-                    if state.engine_state == EngineState::Idle {
-                        state.engine_state = EngineState::Recording;
-                        state.is_toggle_session = true;
-                        let _ = state.event_tx.send(HotkeyEvent::StartCandidate);
-                        let _ = state.event_tx.send(HotkeyEvent::StartConfirmed);
-                    } else if state.engine_state == EngineState::Recording {
-                        state.engine_state = EngineState::Processing;
-                        state.is_toggle_session = false;
-                        let _ = state.event_tx.send(HotkeyEvent::Stop);
-                    }
-                }
-            }
-        }
-    } else if is_up {
+    let was_active = matches_preset(state.preset_id, &state.pressed_keys);
+    if is_up {
         state.pressed_keys.remove(&vk);
-
-        if state.mode == ActivationMode::Hold {
-            let is_combo_key = preset_contains_vk(state.preset_id, vk);
-            if is_combo_key {
-                if state.engine_state == EngineState::CandidateHold {
-                    let elapsed = state
-                        .candidate_start
-                        .map(|t| t.elapsed())
-                        .unwrap_or_default();
-                    if elapsed >= state.min_hold_time {
-                        // Was held past min_hold_time: normal hold release stops and pastes
-                        state.engine_state = EngineState::Processing;
-                        state.candidate_start = None;
-                        state.is_toggle_session = false;
-                        let _ = state.event_tx.send(HotkeyEvent::Stop);
-                    } else {
-                        // User quickly tapped the keys: transition to toggle recording so user speech is captured!
-                        state.engine_state = EngineState::Recording;
-                        state.is_toggle_session = true;
-                        state.candidate_start = None;
-                        let _ = state.event_tx.send(HotkeyEvent::StartConfirmed);
-                    }
-                } else if state.engine_state == EngineState::Recording && !state.is_toggle_session {
-                    // Normal hold-mode release: stop and process
-                    state.engine_state = EngineState::Processing;
-                    state.candidate_start = None;
-                    let _ = state.event_tx.send(HotkeyEvent::Stop);
-                }
-            }
+        if was_active && !matches_preset(state.preset_id, &state.pressed_keys) {
+            release_hold(state);
         }
+        return;
+    }
+    if !is_down || !state.pressed_keys.insert(vk) {
+        return; // Not a fresh key-down; Windows repeats while a key is held.
+    }
+    if vk == VK_ESCAPE && cancel_active(state) {
+        return;
+    }
+    if was_active || !matches_preset(state.preset_id, &state.pressed_keys) {
+        return;
+    }
+
+    match (state.mode, state.engine_state) {
+        (ActivationMode::Hold, EngineState::Idle) => {
+            state.engine_state = EngineState::CandidateHold;
+            state.candidate_start = Some(Instant::now());
+            state.candidate_seq = state.candidate_seq.wrapping_add(1);
+            let seq = state.candidate_seq;
+            let min_hold = state.min_hold_time;
+            let _ = state.event_tx.send(HotkeyEvent::StartCandidate);
+            thread::spawn(move || {
+                thread::sleep(min_hold);
+                if let Some(s) = HOOK_STATE.lock().unwrap().as_mut() {
+                    if s.candidate_seq == seq && s.engine_state == EngineState::CandidateHold {
+                        confirm_candidate(s);
+                    }
+                }
+            });
+        }
+        (ActivationMode::Toggle, EngineState::Idle) => {
+            let _ = state.event_tx.send(HotkeyEvent::StartCandidate);
+            confirm_candidate(state);
+        }
+        (ActivationMode::Toggle, EngineState::Recording) => stop_recording(state),
+        _ => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state(
+        mode: ActivationMode,
+        engine_state: EngineState,
+    ) -> (HookSharedState, Receiver<HotkeyEvent>) {
+        let (event_tx, rx) = channel();
+        (
+            HookSharedState {
+                mode,
+                preset_id: 3,
+                engine_state,
+                pressed_keys: HashSet::new(),
+                candidate_start: None,
+                candidate_seq: 0,
+                min_hold_time: Duration::from_millis(250),
+                pending_config: None,
+                event_tx,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn short_hold_is_ignored_for_keyup_and_watchdog() {
+        for watchdog in [false, true] {
+            let (mut s, rx) = state(ActivationMode::Hold, EngineState::CandidateHold);
+            s.candidate_start = Some(Instant::now());
+            s.pressed_keys.insert(VK_RMENU);
+            if watchdog {
+                release_hold(&mut s);
+            } else {
+                handle_raw_key_event(&mut s, VK_RMENU, false, true);
+            }
+            assert_eq!(rx.try_recv(), Ok(HotkeyEvent::TapIgnored));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn threshold_release_before_confirmation_still_shows_pill_and_stops() {
+        let (mut s, rx) = state(ActivationMode::Hold, EngineState::CandidateHold);
+        s.candidate_start = Some(Instant::now() - s.min_hold_time);
+        release_hold(&mut s);
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartConfirmed));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Stop));
+    }
+
+    #[test]
+    fn auto_stop_then_release_does_not_duplicate_stop_or_rearm() {
+        let (mut s, rx) = state(ActivationMode::Hold, EngineState::Recording);
+        s.pressed_keys.insert(VK_RMENU);
+        stop_recording(&mut s);
+        stop_recording(&mut s);
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Stop));
+        finish_session(&mut s);
+        handle_raw_key_event(&mut s, VK_RMENU, true, false); // repeat while still down
+        handle_raw_key_event(&mut s, VK_RMENU, false, true);
+        assert_eq!(s.engine_state, EngineState::Idle);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn toggle_requires_a_fresh_chord_not_auto_repeat_or_release() {
+        let (mut s, rx) = state(ActivationMode::Toggle, EngineState::Idle);
+        handle_raw_key_event(&mut s, VK_RMENU, true, false);
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartCandidate));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartConfirmed));
+        handle_raw_key_event(&mut s, VK_RMENU, true, false);
+        handle_raw_key_event(&mut s, VK_RMENU, false, true);
+        assert!(rx.try_recv().is_err());
+        handle_raw_key_event(&mut s, VK_RMENU, true, false);
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Stop));
+    }
 
     #[test]
     fn test_preset_definitions() {

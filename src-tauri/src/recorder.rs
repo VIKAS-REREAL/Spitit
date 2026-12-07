@@ -55,7 +55,7 @@ impl AudioRecorder {
         on_auto_stop: FAutoStop,
     ) -> Self
     where
-        FLevel: Fn(f32) + Send + 'static,
+        FLevel: Fn(f32, [f32; 5]) + Send + 'static,
         FCountdown: Fn(u32) + Send + 'static,
         FAutoStop: Fn() + Send + 'static,
     {
@@ -302,7 +302,7 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
     on_countdown: FCountdown,
     on_auto_stop: FAutoStop,
 ) where
-    FLevel: Fn(f32) + Send + 'static,
+    FLevel: Fn(f32, [f32; 5]) + Send + 'static,
     FCountdown: Fn(u32) + Send + 'static,
     FAutoStop: Fn() + Send + 'static,
 {
@@ -311,7 +311,6 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
     let mut stream_sample_rate = TARGET_SAMPLE_RATE;
     let mut start_instant: Option<Instant> = None;
     let mut last_countdown_secs = 0u32;
-    let mut auto_stopped = false;
 
     let sample_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
@@ -324,7 +323,6 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
                     continue;
                 }
 
-                auto_stopped = false;
                 last_countdown_secs = 0;
                 let host = cpal::default_host();
 
@@ -443,7 +441,7 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
                 }
 
                 let elapsed = start_instant
-                    .map(|t| t.elapsed().as_secs_f32())
+                    .map(|t| t.elapsed().as_secs_f32().min(MAX_DURATION_SECS))
                     .unwrap_or(0.0);
                 *last_dur_store.lock().unwrap() = elapsed;
                 start_instant = None;
@@ -454,8 +452,9 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
                 }
 
                 let raw_samples = {
-                    let buf = audio_buffer.lock().unwrap();
-                    buf.clone()
+                    let mut buf = audio_buffer.lock().unwrap();
+                    buf.truncate((stream_sample_rate as f32 * MAX_DURATION_SECS) as usize);
+                    std::mem::take(&mut *buf)
                 };
 
                 if raw_samples.is_empty() {
@@ -477,8 +476,8 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
                 let resampled = resample_to_16k(&raw_samples, stream_sample_rate);
 
                 // Trim leading & trailing silences before cloud upload
-                let trimmed =
-                    trim_silence(&resampled, TARGET_SAMPLE_RATE, DEFAULT_SILENCE_THRESHOLD);
+                let threshold = trim_threshold(&resampled);
+                let trimmed = trim_silence(&resampled, TARGET_SAMPLE_RATE, threshold);
 
                 let audio_samples = if !trimmed.is_empty() {
                     trimmed
@@ -519,12 +518,13 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
                     if let Some(start_t) = start_instant {
                         let elapsed = start_t.elapsed().as_secs_f32();
 
-                        // 1. Check hard 90s limit (Section 4.3)
-                        if elapsed >= MAX_DURATION_SECS && !auto_stopped {
-                            auto_stopped = true;
+                        if elapsed >= MAX_DURATION_SECS {
+                            // Freeze capture now, but preserve the buffer for the queued Stop.
+                            is_rec_flag.store(false, Ordering::SeqCst);
                             on_auto_stop();
-                        } else if elapsed >= COUNTDOWN_THRESHOLD_SECS {
-                            // Countdown in last 10 seconds (80s - 90s)
+                            continue;
+                        }
+                        if elapsed >= COUNTDOWN_THRESHOLD_SECS {
                             let remaining = (MAX_DURATION_SECS - elapsed).ceil() as u32;
                             if remaining != last_countdown_secs {
                                 last_countdown_secs = remaining;
@@ -532,33 +532,12 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
                             }
                         }
 
-                        // 2. Real-time mic level update (30-50 Hz)
-                        let buf_lock = audio_buffer.lock().unwrap();
-                        let total_len = buf_lock.len();
-                        // Compute RMS on the most recent 1024 samples (~25ms at 44.1k/48k)
-                        let window_size = 1024.min(total_len);
-                        if window_size > 64 {
-                            let slice = &buf_lock[total_len - window_size..];
-                            let mut sum_sq: f64 = 0.0;
-                            for &s in slice {
-                                let norm = s as f64 / 32768.0;
-                                sum_sq += norm * norm;
-                            }
-                            let rms = (sum_sq / window_size as f64).sqrt() as f32;
-
-                            // Apply noise floor gate & perceptual loudness scaling
-                            // Non-linear power response ensures quiet speech, headsets, and whispers
-                            // trigger visible dynamic wave motion, while loud speech caps cleanly at 1.0.
-                            let normalized = if rms <= DEFAULT_SILENCE_THRESHOLD {
-                                0.0
-                            } else {
-                                let diff = (rms - DEFAULT_SILENCE_THRESHOLD).max(0.0);
-                                ((diff / 0.035).sqrt()).clamp(0.0, 1.0)
-                            };
-                            on_mic_level(normalized);
-                        } else {
-                            on_mic_level(0.0);
-                        }
+                        let (level, bands) = {
+                            let buf = audio_buffer.lock().unwrap();
+                            let window = (stream_sample_rate as usize / 33).min(buf.len());
+                            voice_levels(&buf[buf.len() - window..], stream_sample_rate)
+                        };
+                        on_mic_level(level, bands);
                     }
                 }
             }
@@ -570,40 +549,63 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
     }
 }
 
-/// Trims leading and trailing silence from audio with a 100ms safety pad.
+/// Real band energies, from bass (left) to consonants/highs (right).
+/// The lightweight crossover is for visualization, not speech classification.
+fn voice_levels(samples: &[i16], rate: u32) -> (f32, [f32; 5]) {
+    if samples.len() < 64 {
+        return (0.0, [0.0; 5]);
+    }
+    let cutoff = [220.0_f32, 500.0, 1050.0, 2400.0];
+    let coefficients = cutoff.map(|f| 1.0 - (-std::f32::consts::TAU * f / rate as f32).exp());
+    let scale = 1.0 / 32768.0;
+    let mut low = [samples[0] as f32 * scale; 4];
+    let mut energy = [0.0_f32; 5];
+    let mut sum = 0.0;
+    for &sample in samples {
+        let x = sample as f32 * scale;
+        sum += x * x;
+        for i in 0..4 {
+            low[i] += coefficients[i] * (x - low[i]);
+        }
+        let parts = [
+            low[0],
+            low[1] - low[0],
+            low[2] - low[1],
+            low[3] - low[2],
+            x - low[3],
+        ];
+        for (total, part) in energy.iter_mut().zip(parts) {
+            *total += part * part;
+        }
+    }
+    let rms = (sum / samples.len() as f32).sqrt();
+    let db = 20.0 * rms.max(1e-6).log10();
+    let level = ((db + 58.0) / 46.0).clamp(0.0, 1.0);
+    let bands = energy.map(|e| level * (1.7 * (e / sum.max(1e-12)).sqrt()).min(1.0));
+    (level, bands)
+}
+
+fn trim_threshold(samples: &[i16]) -> f32 {
+    // Never set the edge gate above a small fraction of a quiet mic's peak RMS.
+    let peak = samples
+        .chunks(TARGET_SAMPLE_RATE as usize / 50)
+        .map(rms)
+        .fold(0.0_f32, f32::max);
+    (peak * 0.08).clamp(DEFAULT_SILENCE_THRESHOLD, 0.004)
+}
+
+/// Trim leading/trailing silence with a pad; never cut gaps within speech.
 pub fn trim_silence(samples: &[i16], sample_rate: u32, threshold: f32) -> Vec<i16> {
-    if samples.is_empty() {
+    let window = (sample_rate as usize / 50).max(64);
+    let pad = (sample_rate as usize * 18 / 100).max(128);
+    let chunks = samples.chunks(window);
+    let Some(first) = chunks.clone().position(|s| !is_silent(s, threshold)) else {
         return Vec::new();
-    }
-
-    let window_size = (sample_rate as usize / 50).max(64); // ~20ms window
-    let pad_samples = (sample_rate as usize / 10).max(128); // ~100ms safety pad
-
-    let mut start_idx = 0;
-    let mut end_idx = samples.len();
-
-    // Find start (first audible window)
-    for (i, window) in samples.chunks(window_size).enumerate() {
-        if !is_silent(window, threshold) {
-            start_idx = (i * window_size).saturating_sub(pad_samples);
-            break;
-        }
-    }
-
-    // Find end (last audible window)
-    let chunks: Vec<_> = samples.chunks(window_size).collect();
-    for (i, window) in chunks.iter().enumerate().rev() {
-        if !is_silent(window, threshold) {
-            end_idx = ((i + 1) * window_size + pad_samples).min(samples.len());
-            break;
-        }
-    }
-
-    if start_idx >= end_idx {
-        return Vec::new();
-    }
-
-    samples[start_idx..end_idx].to_vec()
+    };
+    let last = chunks.clone().len() - chunks.rev().position(|s| !is_silent(s, threshold)).unwrap();
+    let start = (first * window).saturating_sub(pad);
+    let end = (last * window + pad).min(samples.len());
+    samples[start..end].to_vec()
 }
 
 /// Resamples any source sample rate to exact 16kHz mono using linear interpolation.
@@ -630,16 +632,18 @@ pub fn resample_to_16k(input: &[i16], from_rate: u32) -> Vec<i16> {
 
 /// Calculate RMS volume and test if below threshold.
 pub fn is_silent(samples: &[i16], threshold: f32) -> bool {
-    if samples.is_empty() {
-        return true;
-    }
-    let mut sum_sq: f64 = 0.0;
-    for &s in samples {
-        let norm = s as f64 / 32768.0;
-        sum_sq += norm * norm;
-    }
-    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
-    rms < threshold
+    samples.is_empty() || rms(samples) < threshold
+}
+
+fn rms(samples: &[i16]) -> f32 {
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let norm = s as f64 / 32768.0;
+            norm * norm
+        })
+        .sum();
+    (sum_sq / samples.len().max(1) as f64).sqrt() as f32
 }
 
 /// Encode int16 PCM samples to in-memory WAV bytes.
@@ -671,6 +675,34 @@ pub fn encode_wav(samples: &[i16], sample_rate: u32) -> Result<Vec<u8>, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meter_is_flat_in_silence_and_tracks_bass_and_loudness() {
+        let tone = |hz: f32, amp: f32| -> Vec<i16> {
+            (0..1440)
+                .map(|i| (amp * (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin()) as i16)
+                .collect()
+        };
+        assert_eq!(voice_levels(&[0; 1440], 48000), (0.0, [0.0; 5]));
+        let (baseline, bass) = voice_levels(&tone(130.0, 1000.0), 48000);
+        let (louder, _) = voice_levels(&tone(130.0, 4000.0), 48000);
+        let (_, highs) = voice_levels(&tone(3400.0, 1000.0), 48000);
+        assert!(louder > baseline);
+        assert!(bass[0] > bass[4] && highs[4] > highs[0]);
+    }
+
+    #[test]
+    fn trimming_keeps_quiet_speech_and_internal_pauses() {
+        let mut audio = vec![4; 8000];
+        audio.extend([45; 3200]);
+        audio.extend([4; 6000]);
+        audio.extend([45; 3200]);
+        audio.extend([4; 8000]);
+        let out = trim_silence(&audio, 16000, trim_threshold(&audio));
+        assert!(out.len() < audio.len());
+        assert_eq!(out.iter().filter(|&&s| s == 45).count(), 6400);
+        assert!(out.windows(6000).any(|w| w.iter().all(|&s| s == 4)));
+    }
 
     #[test]
     fn test_resampling() {

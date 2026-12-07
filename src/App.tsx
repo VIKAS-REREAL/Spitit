@@ -584,7 +584,7 @@ export default function App() {
                     <div className="win-hero-sub">
                       {apiKey ? (
                         <>
-                          Hold or tap <strong>{activeHotkeyDisplay}</strong> to speak anywhere.
+                          {settings.mode === "hold" ? "Hold" : "Press"} <strong>{activeHotkeyDisplay}</strong> to speak anywhere.
                         </>
                       ) : (
                         <>Enter your free Groq API key to activate voice dictation and speech recognition.</>
@@ -607,7 +607,7 @@ export default function App() {
                         {settings.language === "hinglish" ? "Hinglish (AI)" : "English (Fast)"}
                       </span>
                       <span className="win-hero-badge">
-                        {settings.mode === "hold" ? "Hold or Tap" : "Toggle Mode"}
+                        {settings.mode === "hold" ? "Hold Mode" : "Toggle Mode"}
                       </span>
                     </>
                   )}
@@ -866,7 +866,7 @@ export default function App() {
                   <div>
                     <h3 className="win-card-title">Minimum Hold Time (Tap Threshold)</h3>
                     <p className="win-card-desc">
-                      Taps shorter than this are ignored to prevent accidental triggers (no pill, no API call).
+                      In Hold mode, taps shorter than this are ignored to prevent accidental triggers (no pill, no API call).
                     </p>
                   </div>
                   <div className="win-slider-wrap">
@@ -916,7 +916,7 @@ export default function App() {
                   <textarea
                     className="win-sandbox-textarea custom-scrollbar"
                     rows={4}
-                    placeholder={`Hold or tap ${activeHotkeyDisplay} and speak... Your transcribed text will appear here.`}
+                    placeholder={`${settings.mode === "hold" ? "Hold" : "Press"} ${activeHotkeyDisplay} and speak... Your transcribed text will appear here.`}
                     value={testDictationText}
                     onChange={(e) => setTestDictationText(e.target.value)}
                   />
@@ -1034,7 +1034,7 @@ export default function App() {
                 <div className="win-radio-grid">
                   {[
                     { id: "en", name: "English (Default & Fast)", desc: "Direct Whisper v3 Turbo transcription with sub-second speed. Recommended." },
-                    { id: "hinglish", name: "Hinglish (AI Enhanced)", desc: "Natural Hindi + English mixed speech in Roman script. Cleaned with LLaMA 3.1." },
+                    { id: "hinglish", name: "Hinglish (AI Enhanced)", desc: "Hindi in English letters, with English words kept in English. No translation." },
                     { id: "auto", name: "Auto Detect", desc: "Whisper automatically identifies language." },
                     { id: "hi", name: "Hindi (Devanagari)", desc: "Transcribes Hindi audio into native Devanagari script (हिन्दी)." },
                     { id: "mixed_hi_en", name: "Mixed Hindi + English", desc: "Hindi in Devanagari, English words in Latin script." },

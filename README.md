@@ -32,7 +32,9 @@ Spitit is built from the ground up to be:
 
 1. **Hold to Speak:** Press and hold `Alt + Left Shift` (or toggle mode, or your custom shortcut) in any Windows application.
 2. **Signature Glass Pill:** A non-activating floating status pill appears with an audio waveform responding to your live voice intensity.
-3. **Release to Paste:** Release the hotkey. Your audio is transcribed and pasted into your active cursor position via simulated `Ctrl + V`.
+3. **Release to Paste:** Release the hotkey in Hold mode, or press it again in Toggle mode. At 90 seconds Spitit submits automatically and waits for a fresh press before recording again.
+
+If Groq times out or rate-limits a submission, the pill lets you **Retry** the latest failed dictation or discard it with **×**. A successful retry copies the text so it cannot unexpectedly paste into an old window. See the [provider limits and Hinglish guide](docs/dictation-reliability.md).
 
 ---
 

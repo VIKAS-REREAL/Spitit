@@ -19,7 +19,11 @@ interface UserSettings {
 
 export default function PillWindow() {
   const [state, setState] = useState<PillState>("silent");
-  const [micLevel, setMicLevel] = useState<number>(0);
+  const [micBands, setMicBands] = useState<number[]>([]);
+  const [copiedOnly, setCopiedOnly] = useState(false);
+  const [retryAt, setRetryAt] = useState<number | null>(null);
+  const [now, setNow] = useState(Date.now);
+  const hideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [wordCount, setWordCount] = useState<number>(0);
   const [countdownRemaining, setCountdownRemaining] = useState<number | null>(null);
   const [errorMessage, setErrorMessage] = useState<string>("Error");
@@ -35,6 +39,15 @@ export default function PillWindow() {
     play_sound: true,
     volume: 0.7,
   });
+
+  useEffect(() => {
+    if (retryAt === null || retryAt <= Date.now()) return;
+    const timer = setInterval(() => {
+      setNow(Date.now());
+      if (Date.now() >= retryAt) clearInterval(timer);
+    }, 250);
+    return () => clearInterval(timer);
+  }, [retryAt]);
 
   // Load initial settings
   useEffect(() => {
@@ -58,8 +71,8 @@ export default function PillWindow() {
     window.addEventListener("contextmenu", preventContext);
 
     // 1. Live real-time mic level from Rust (30-50 Hz)
-    const unlistenLevel = listen<number>("mic_level", (event) => {
-      setMicLevel(event.payload || 0);
+    const unlistenLevel = listen<number[]>("mic_bands", (event) => {
+      setMicBands(event.payload);
     });
 
     // 2. Countdown in last 10 seconds (Section 4.3)
@@ -102,79 +115,73 @@ export default function PillWindow() {
       }
     });
 
-    // 5. Recording states from Rust backend
-    const unlistenState = listen<string>("recording_state", (event) => {
-      const s = event.payload;
+    const scheduleHide = (ms: number) => {
+      clearTimeout(hideTimer.current);
+      hideTimer.current = setTimeout(() => invoke("hide_pill_window").catch(() => {}), ms);
+    };
+
+    const unlistenState = listen<string>("recording_state", ({ payload: s }) => {
+      clearTimeout(hideTimer.current);
+      setRetryAt(null);
+      setCountdownRemaining(null);
       if (s === "recording") {
+        setMicBands([]);
         setState("recording");
-        setCountdownRemaining(null);
       } else if (s === "processing") {
         setState("processing");
-        setCountdownRemaining(null);
       } else if (s === "cancelled") {
         setState("cancelled");
-        setCountdownRemaining(null);
-        setTimeout(() => {
-          invoke("hide_pill_window").catch(() => {});
-        }, 900);
+        scheduleHide(900);
       } else if (s.startsWith("error:")) {
-        const raw = s.replace("error:", "").trim();
+        const retryInfo = /^error:retry:(\d+):(.+)$/.exec(s);
+        const raw = retryInfo ? retryInfo[2] : s.slice(6).trim();
         setState("error");
-        setCountdownRemaining(null);
-
-        // Map honest errors according to Section 4.5
-        if (raw.includes("ERR_MIC_PRIVACY") || raw.includes("ERR_PERMISSION_DENIED")) {
-          setErrorMessage("Mic Blocked (Fix)");
+        setErrorType("");
+        if (raw.startsWith("ERR_MIC_PRIVACY") || raw.startsWith("ERR_PERMISSION_DENIED")) {
+          setErrorMessage("Mic blocked (Fix)");
           setErrorType("privacy");
-        } else if (raw.includes("ERR_NO_DEVICE")) {
-          setErrorMessage("No Mic Found");
+        } else if (raw.startsWith("ERR_NO_DEVICE") || raw.startsWith("ERR_DEVICE_BUSY")) {
+          setErrorMessage(raw.startsWith("ERR_NO_DEVICE") ? "No mic found" : "Mic in use");
           setErrorType("sound_settings");
-        } else if (raw.includes("ERR_DEVICE_BUSY")) {
-          setErrorMessage("Mic In Use by App");
-          setErrorType("sound_settings");
-        } else if (raw.includes("ERR_NO_SPEECH")) {
-          setErrorMessage("Can't Hear You");
-          setErrorType("no_speech");
-        } else if (raw.includes("ERR_NO_API_KEY")) {
-          setErrorMessage("No Groq Key");
+        } else if (raw.startsWith("ERR_NO_SPEECH")) {
+          setErrorMessage("No speech heard");
+        } else if (raw.startsWith("ERR_NO_API_KEY") || raw.startsWith("ERR_INVALID_KEY")) {
+          setErrorMessage(raw.startsWith("ERR_NO_API_KEY") ? "No Groq key" : "Invalid key");
           setErrorType("api_key");
-        } else if (raw.includes("ERR_INVALID_KEY")) {
-          setErrorMessage("Invalid Key");
-          setErrorType("api_key");
-        } else if (raw.includes("ERR_RATE_LIMIT")) {
-          setErrorMessage("Groq Rate Limit");
-          setErrorType("rate_limit");
-        } else if (raw.includes("ERR_NETWORK")) {
-          setErrorMessage("No Internet");
-          setErrorType("network");
-        } else if (raw.includes("ERR_ELEVATED")) {
-          setErrorMessage("Admin App (Copied)");
-          setErrorType("elevated");
+        } else if (raw === "ERR_RATE_LIMIT" || raw === "ERR_ROMAN_RATE_LIMIT") {
+          setErrorMessage("Rate limited");
+        } else if (raw === "ERR_TIMEOUT") {
+          setErrorMessage("Timed out");
+        } else if (raw === "ERR_NETWORK") {
+          setErrorMessage("Network error");
+        } else if (raw === "ERR_ROMANIZE") {
+          setErrorMessage("Hinglish failed");
+        } else if (raw.startsWith("ERR_ELEVATED") || raw.startsWith("ERR_PASTE_COPIED")) {
+          setErrorMessage("Copied · Ctrl+V");
         } else {
-          setErrorMessage(raw.length > 20 ? raw.slice(0, 18) + "..." : raw);
-          setErrorType("general");
+          setErrorMessage(retryInfo ? "Groq error" : "Dictation error");
         }
-
-        setTimeout(() => {
-          invoke("hide_pill_window").catch(() => {});
-        }, 3400);
+        if (retryInfo) {
+          const received = Date.now();
+          setNow(received);
+          setRetryAt(received + Number(retryInfo[1]) * 1000);
+        } else {
+          scheduleHide(3400);
+        }
       }
     });
 
-    // 5. Transcript metadata & completion
-    const unlistenMeta = listen<{ word_count: number }>("transcript_meta", (event) => {
-      const words = event.payload?.word_count || 0;
-      setWordCount(words);
+    const unlistenMeta = listen<{ word_count: number; copied_only: boolean }>("transcript_meta", ({ payload }) => {
+      setWordCount(payload.word_count);
+      setCopiedOnly(payload.copied_only);
       setState("done");
+      setRetryAt(null);
       setCountdownRemaining(null);
-
-      setTimeout(() => {
-        invoke("hide_pill_window").catch(() => {});
-      }, 1400);
+      scheduleHide(1400);
     });
 
     // 6. Foreground app changed
-    const unlistenApp = listen<ForegroundApp>("foreground_app_changed", (event) => {
+    const unlistenApp = listen<ForegroundApp>("dictation_target", (event) => {
       if (event.payload) {
         setActiveApp(event.payload);
       }
@@ -189,6 +196,7 @@ export default function PillWindow() {
     window.addEventListener("keydown", handleKeyDown);
 
     return () => {
+      clearTimeout(hideTimer.current);
       unlistenLevel.then((f) => f());
       unlistenCountdown.then((f) => f());
       unlistenStartSound.then((f) => f());
@@ -241,7 +249,7 @@ export default function PillWindow() {
     } else if (errorType === "sound_settings") {
       invoke("open_windows_settings", { uri: "ms-settings:sound" }).catch(() => {});
     } else {
-      invoke("open_settings_window").catch(() => {});
+      invoke("open_api_key_settings").catch(() => {});
     }
   };
 
@@ -262,7 +270,8 @@ export default function PillWindow() {
     >
       <Pill
         state={state}
-        micLevel={micLevel}
+        micBands={micBands}
+        copiedOnly={copiedOnly}
         wordCount={wordCount}
         errorMessage={errorMessage}
         countdownRemaining={countdownRemaining}
@@ -270,7 +279,12 @@ export default function PillWindow() {
         appIconUrl={activeApp.icon_data_url}
         enableEdgeAnimation={edgeAnimEnabled}
         onMouseDownDrag={handleMouseDown}
-        onClickError={handleActionForError}
+        onClickError={errorType ? handleActionForError : undefined}
+        retrySeconds={retryAt === null ? null : Math.max(0, Math.ceil((retryAt - now) / 1000))}
+        onRetry={() => invoke("retry_dictation").catch(() => {})}
+        onDismiss={() => {
+          invoke("discard_failed_dictation").then(() => invoke("hide_pill_window")).catch(() => {});
+        }}
       />
     </div>
   );

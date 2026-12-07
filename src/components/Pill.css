@@ -158,10 +158,12 @@
   justify-content: center;
   flex-shrink: 0;
   z-index: 1;
-}
-
-.pill-app-icon-svg {
-  opacity: 0.9;
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+  color: white;
+  font-size: 9px;
+  font-weight: 700;
 }
 
 /* ── Record / standby dot ─────────────────────────────────────── */
@@ -203,7 +205,7 @@
   width: 2.4px;
   border-radius: 2px;
   background: #ffffff;
-  transition: opacity 60ms ease-out;
+  transition: height 65ms ease-out, opacity 65ms ease-out;
   will-change: height, opacity;
 }
 
@@ -274,27 +276,37 @@
 }
 
 /* ── Error ────────────────────────────────────────────────────── */
-.pill-badge-error {
-  width: 13px;
-  height: 13px;
-  border-radius: 50%;
-  background: rgba(255, 69, 58, 0.18);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
+.pill-error-actions { gap: 4px; min-width: 0; }
+
+.pill-error-actions button {
+  border: 0;
+  font: inherit;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
 }
 
-.pill-error-label {
-  font-size: 11px;
-  font-weight: 500;
+.pill-error-actions button:disabled { cursor: default; }
+
+.pill-error-actions .pill-error-label {
+  font-size: 10.5px;
   color: #ff8580;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 100px;
-  letter-spacing: -0.01em;
+  min-width: 0;
 }
+
+.pill-error-actions .pill-retry {
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  color: #ffd505;
+  background: #ffd50520;
+}
+
+.pill-error-actions .pill-retry:disabled { color: #ddd3a6; }
+.pill-error-actions .pill-dismiss { padding: 0 2px; color: #ccc; font-size: 13px; }
 
 /* ── Cancelled ────────────────────────────────────────────────── */
 .pill-cancelled-label {

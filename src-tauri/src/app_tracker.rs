@@ -17,7 +17,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -354,44 +354,30 @@ unsafe fn resolve_real_window_hwnd(hwnd: HWND) -> HWND {
 
 /// Tries extracting icon from window handle via WM_GETICON or class icon.
 unsafe fn extract_icon_from_hwnd(hwnd: HWND) -> Option<String> {
-    // 1. WM_GETICON BIG
-    let mut hicon_val = 0usize;
-    let _ = SendMessageTimeoutW(
-        hwnd,
-        WM_GETICON,
-        WPARAM(ICON_BIG as usize),
-        LPARAM(0),
-        SMTO_ABORTIFHUNG,
-        35,
-        Some(&mut hicon_val),
-    );
-    if hicon_val != 0 {
-        return hicon_to_png_data_url(HICON(hicon_val as *mut _), false);
+    for size in [ICON_BIG, ICON_SMALL] {
+        let mut icon = 0usize;
+        let _ = SendMessageTimeoutW(
+            hwnd,
+            WM_GETICON,
+            WPARAM(size as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            35,
+            Some(&mut icon),
+        );
+        if icon != 0 {
+            if let Some(url) = hicon_to_png_data_url(HICON(icon as *mut _), false) {
+                return Some(url);
+            }
+        }
     }
-
-    // 2. WM_GETICON SMALL
-    let _ = SendMessageTimeoutW(
-        hwnd,
-        WM_GETICON,
-        WPARAM(ICON_SMALL as usize),
-        LPARAM(0),
-        SMTO_ABORTIFHUNG,
-        35,
-        Some(&mut hicon_val),
-    );
-    if hicon_val != 0 {
-        return hicon_to_png_data_url(HICON(hicon_val as *mut _), false);
-    }
-
-    // 3. Class Icon (instant, non-blocking)
-    let class_icon = GetClassLongPtrW(hwnd, GCLP_HICON);
-    if class_icon != 0 {
-        return hicon_to_png_data_url(HICON(class_icon as *mut _), false);
-    }
-
-    let class_icon_sm = GetClassLongPtrW(hwnd, GCLP_HICONSM);
-    if class_icon_sm != 0 {
-        return hicon_to_png_data_url(HICON(class_icon_sm as *mut _), false);
+    for field in [GCLP_HICON, GCLP_HICONSM] {
+        let icon = GetClassLongPtrW(hwnd, field);
+        if icon != 0 {
+            if let Some(url) = hicon_to_png_data_url(HICON(icon as *mut _), false) {
+                return Some(url);
+            }
+        }
     }
 
     None
@@ -428,79 +414,20 @@ unsafe fn hicon_to_png_data_url(hicon: HICON, should_destroy: bool) -> Option<St
         return None;
     }
 
-    let hbm_color = icon_info.hbmColor;
-    if hbm_color.0.is_null() {
-        if should_destroy {
-            let _ = DestroyIcon(hicon);
-        }
-        if !icon_info.hbmMask.0.is_null() {
-            let _ = DeleteObject(icon_info.hbmMask);
-        }
-        return None;
-    }
-
-    let mut bmp = BITMAP::default();
-    if GetObjectW(
-        hbm_color,
-        std::mem::size_of::<BITMAP>() as i32,
-        Some(&mut bmp as *mut _ as *mut _),
-    ) == 0
-    {
-        if should_destroy {
-            let _ = DestroyIcon(hicon);
-        }
-        let _ = DeleteObject(icon_info.hbmColor);
-        if !icon_info.hbmMask.0.is_null() {
-            let _ = DeleteObject(icon_info.hbmMask);
-        }
-        return None;
-    }
-
-    let width = bmp.bmWidth as u32;
-    let height = bmp.bmHeight as u32;
-    if width == 0 || height == 0 {
-        if should_destroy {
-            let _ = DestroyIcon(hicon);
-        }
-        let _ = DeleteObject(icon_info.hbmColor);
-        if !icon_info.hbmMask.0.is_null() {
-            let _ = DeleteObject(icon_info.hbmMask);
-        }
-        return None;
-    }
-
-    let image_size = (width * height * 4) as usize;
     let hdc = CreateCompatibleDC(HDC(std::ptr::null_mut()));
-    let mut bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            biHeight: -(height as i32), // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            biSizeImage: image_size as u32,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        },
-        ..Default::default()
+    let color = read_icon_bitmap(hdc, icon_info.hbmColor);
+    let has_alpha = color
+        .as_ref()
+        .is_some_and(|(_, _, pixels)| pixels.chunks_exact(4).any(|p| p[3] != 0));
+    let mask = if has_alpha {
+        None
+    } else {
+        read_icon_bitmap(hdc, icon_info.hbmMask)
     };
-
-    let mut bgra_pixels = vec![0u8; image_size];
-    let lines = GetDIBits(
-        hdc,
-        hbm_color,
-        0,
-        height,
-        Some(bgra_pixels.as_mut_ptr() as *mut _),
-        &mut bmi,
-        DIB_RGB_COLORS,
-    );
-
     let _ = DeleteDC(hdc);
-    let _ = DeleteObject(icon_info.hbmColor);
+    if !icon_info.hbmColor.0.is_null() {
+        let _ = DeleteObject(icon_info.hbmColor);
+    }
     if !icon_info.hbmMask.0.is_null() {
         let _ = DeleteObject(icon_info.hbmMask);
     }
@@ -508,38 +435,43 @@ unsafe fn hicon_to_png_data_url(hicon: HICON, should_destroy: bool) -> Option<St
         let _ = DestroyIcon(hicon);
     }
 
-    if lines == 0 {
-        return None;
-    }
-
-    // Convert BGRA to RGBA with alpha channel detection
-    let mut has_non_zero_alpha = false;
-    for chunk in bgra_pixels.chunks(4) {
-        if chunk[3] > 0 {
-            has_non_zero_alpha = true;
-            break;
-        }
-    }
-
-    let mut rgba_img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(width, height);
-    for y in 0..height {
-        for x in 0..width {
-            let idx = ((y * width + x) * 4) as usize;
-            let b = bgra_pixels[idx];
-            let g = bgra_pixels[idx + 1];
-            let r = bgra_pixels[idx + 2];
-            let a = if has_non_zero_alpha {
-                bgra_pixels[idx + 3]
+    let rgba_img = if let Some((width, height, pixels)) = color {
+        let mask = mask
+            .as_ref()
+            .filter(|(w, h, _)| *w == width && *h == height);
+        let mut rgba = Vec::with_capacity(pixels.len());
+        for (i, p) in pixels.chunks_exact(4).enumerate() {
+            let alpha = if has_alpha {
+                p[3]
+            } else if mask.is_some_and(|(_, _, m)| m[i * 4] != 0) {
+                0
             } else {
-                // If the icon bitmap didn't specify an alpha channel, treat solid pixels as 255
-                if r == 0 && g == 0 && b == 0 {
-                    0
-                } else {
-                    255
-                }
+                255 // Without an AND mask, black is still a legitimate icon color.
             };
-            rgba_img.put_pixel(x, y, Rgba([r, g, b, a]));
+            rgba.extend_from_slice(&[p[2], p[1], p[0], alpha]);
         }
+        ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, rgba)?
+    } else {
+        // Monochrome icons store an AND mask above an equally tall XOR bitmap.
+        let (width, double_height, pixels) = mask?;
+        if double_height % 2 != 0 {
+            return None;
+        }
+        let height = double_height / 2;
+        let plane = (width * height * 4) as usize;
+        let mut rgba = Vec::with_capacity(plane);
+        for i in (0..plane).step_by(4) {
+            let and_bit = pixels[i] != 0;
+            let xor_bit = pixels[plane + i] != 0;
+            let shade = if xor_bit { 255 } else { 0 };
+            // PNG can't invert the destination; approximate that case with white.
+            let alpha = if and_bit && !xor_bit { 0 } else { 255 };
+            rgba.extend_from_slice(&[shade, shade, shade, alpha]);
+        }
+        ImageBuffer::<Rgba<u8>, _>::from_raw(width, height, rgba)?
+    };
+    if rgba_img.pixels().all(|p| p[3] == 0) {
+        return None;
     }
 
     // Encode to in-memory PNG
@@ -550,6 +482,49 @@ unsafe fn hicon_to_png_data_url(hicon: HICON, should_destroy: bool) -> Option<St
 
     let b64 = base64_encode(png_bytes.get_ref());
     Some(format!("data:image/png;base64,{b64}"))
+}
+
+/// Read both color and monochrome GDI bitmaps as top-down BGRA.
+unsafe fn read_icon_bitmap(hdc: HDC, bitmap: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
+    if hdc.0.is_null() || bitmap.0.is_null() {
+        return None;
+    }
+    let mut bmp = BITMAP::default();
+    if GetObjectW(
+        bitmap,
+        std::mem::size_of::<BITMAP>() as i32,
+        Some(&mut bmp as *mut _ as *mut _),
+    ) == 0
+    {
+        return None;
+    }
+    let (width, height) = (bmp.bmWidth, bmp.bmHeight);
+    if !(1..=1024).contains(&width) || !(1..=2048).contains(&height) {
+        return None;
+    }
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let lines = GetDIBits(
+        hdc,
+        bitmap,
+        0,
+        height as u32,
+        Some(pixels.as_mut_ptr().cast()),
+        &mut bmi,
+        DIB_RGB_COLORS,
+    );
+    (lines == height).then_some((width as u32, height as u32, pixels))
 }
 
 fn base64_encode(data: &[u8]) -> String {

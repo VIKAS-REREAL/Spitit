@@ -40,7 +40,11 @@ pub fn paste_text(text: &str, target_hwnd_val: isize, auto_paste: bool) -> Resul
     }
 
     // 2. Wait for physical modifier keys to be released so SendInput isn't corrupted
-    wait_for_modifiers_release();
+    if !wait_for_modifiers_release() {
+        return Err(
+            "ERR_PASTE_COPIED: Shortcut still held. Transcript copied to clipboard.".into(),
+        );
+    }
 
     // 3. Ensure target window is in foreground
     let target_hwnd = HWND(target_hwnd_val as *mut _);
@@ -61,8 +65,14 @@ pub fn paste_text(text: &str, target_hwnd_val: isize, auto_paste: bool) -> Resul
         }
     }
 
-    // 4. Settle delay
+    // Don't send Ctrl+V into whatever happens to be active if the target closed,
+    // Windows refused focus, or the user switched windows while we were waiting.
     sleep(Duration::from_millis(50));
+    if unsafe { GetForegroundWindow() } != target_hwnd || target_hwnd.0.is_null() {
+        return Err(
+            "ERR_PASTE_COPIED: Target window unavailable. Transcript copied to clipboard.".into(),
+        );
+    }
 
     // 5. Simulate Ctrl+V
     send_ctrl_v()?;
@@ -76,10 +86,10 @@ unsafe fn show_window_activate(hwnd: HWND) {
 }
 
 /// Waits for physical modifier keys (Alt, Shift, Ctrl, Win) to be released by the user.
-/// Times out after 450ms to prevent hanging if a key state is desynced.
-pub fn wait_for_modifiers_release() {
+/// Times out after 2s to prevent hanging if a key state is desynced.
+fn wait_for_modifiers_release() -> bool {
     let start = Instant::now();
-    let max_wait = Duration::from_millis(450);
+    let max_wait = Duration::from_secs(2);
 
     let modifiers = [
         VK_MENU.0 as i32,
@@ -105,13 +115,13 @@ pub fn wait_for_modifiers_release() {
             }
         }
         if !any_down {
-            break;
+            // Allow Windows to clear its internal modifier flags.
+            sleep(Duration::from_millis(25));
+            return true;
         }
         sleep(Duration::from_millis(15));
     }
-
-    // Additional settling to allow Windows to clear internal modifier flags
-    sleep(Duration::from_millis(25));
+    false
 }
 
 /// Checks if a window belongs to an elevated (Administrator) process.

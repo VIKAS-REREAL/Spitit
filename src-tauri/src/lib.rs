@@ -13,16 +13,18 @@ mod transcriber;
 
 use app_tracker::{AppInfo, AppTracker};
 use db::{DashboardStats, DbManager, HistoryRecord};
-use hotkey::{ActivationMode, EngineState, HotkeyEvent, HotkeyManager, ValidationResult};
+use hotkey::{ActivationMode, HotkeyEvent, HotkeyManager, ValidationResult};
 use recorder::{list_input_devices, AudioDeviceInfo, AudioRecorder};
 use serde::Serialize;
 use settings::UserSettings;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     Emitter, Manager, Wry,
 };
+use transcriber::{DictationInput, TranscriptionError};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
@@ -36,10 +38,10 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetSystemMetrics, GetWindowLongW, SetForegroundWindow,
-    SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    BringWindowToTop, GetSystemMetrics, GetWindowLongW, SetForegroundWindow, SetWindowLongW,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
 };
 
 #[derive(Serialize, Clone)]
@@ -50,6 +52,7 @@ pub struct TranscriptMeta {
     pub wpm: u32,
     pub app_name: String,
     pub app_icon: Option<String>,
+    pub copied_only: bool,
 }
 
 struct AppState {
@@ -61,7 +64,7 @@ struct AppState {
     settings: Mutex<UserSettings>,
     db: Arc<DbManager>,
     tray_lang_items: Mutex<Option<(CheckMenuItem<Wry>, CheckMenuItem<Wry>)>>,
-    captured_app: Mutex<Option<AppInfo>>,
+    failed_dictation: Mutex<Option<FailedDictation>>,
     is_autostart: bool,
 }
 
@@ -381,8 +384,8 @@ fn save_all_settings(
         "toggle" => ActivationMode::Toggle,
         _ => ActivationMode::Hold,
     };
-    state.hotkey_mgr.set_mode(mode);
-    state.hotkey_mgr.update_preset(
+    state.hotkey_mgr.configure(
+        mode,
         new_settings.hotkey_preset,
         new_settings.minimum_hold_time_ms,
     );
@@ -703,11 +706,128 @@ fn hide_pill_window(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn cancel_recording(state: tauri::State<AppState>, app: tauri::AppHandle) -> Result<(), String> {
-    state.recorder.cancel();
-    state.hotkey_mgr.set_engine_state(EngineState::Idle);
-    let _ = app.emit("recording_state", "cancelled");
-    hide_pill_window(app)
+fn cancel_recording(state: tauri::State<AppState>) {
+    // Do not reset the engine while a transcription is in flight: that could let a
+    // second recording start and the first response paste into the wrong session.
+    state.hotkey_mgr.request_cancel();
+}
+
+#[tauri::command]
+fn retry_dictation(state: tauri::State<AppState>) {
+    state.hotkey_mgr.request_retry();
+}
+
+#[tauri::command]
+fn discard_failed_dictation(state: tauri::State<AppState>) {
+    state.failed_dictation.lock().unwrap().take();
+}
+
+struct Dictation {
+    input: DictationInput,
+    language: String,
+    target: AppInfo,
+    duration: f32,
+}
+
+struct FailedDictation {
+    dictation: Dictation,
+    code: &'static str,
+    retry_at: Option<Instant>,
+}
+
+impl FailedDictation {
+    fn wait_seconds(&self) -> u64 {
+        self.retry_at.map_or(0, |at| {
+            let remaining = at.saturating_duration_since(Instant::now());
+            remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)
+        })
+    }
+
+    fn pill_event(&self) -> String {
+        format!("error:retry:{}:{}", self.wait_seconds(), self.code)
+    }
+}
+
+fn show_pill(app: &tauri::AppHandle) {
+    if let Some(pill) = app.get_webview_window("pill") {
+        let _ = pill.show();
+    }
+}
+
+async fn process_dictation(app: tauri::AppHandle, mut dictation: Dictation, retry: bool) {
+    let state = app.state::<AppState>();
+    let mut key = state.api_key.lock().unwrap().clone();
+    if key.is_empty() {
+        key = credentials::get_api_key().unwrap_or_default();
+    }
+    let settings = state.settings.lock().unwrap().clone();
+    // The two provider calls have request/body timeouts (20s + 10s). An error
+    // preserves whichever stage was last reached, without an automatic resend.
+    match transcriber::transcribe(&mut dictation.input, &key, &dictation.language).await {
+        Ok(text) => {
+            let can_auto_paste = settings.auto_paste && !retry;
+            let paste_result = paster::paste_text(&text, dictation.target.hwnd, can_auto_paste);
+            let word_count = text.split_whitespace().count();
+            let duration = dictation.duration;
+            let wpm = if duration >= 0.5 {
+                ((word_count as f32 / duration) * 60.0).round() as u32
+            } else {
+                0
+            };
+            let _ = state.db.save_record(
+                &text,
+                word_count,
+                duration,
+                wpm,
+                &dictation.target.name,
+                dictation.target.icon_data_url.as_deref(),
+                &dictation.language,
+                settings.save_history,
+                settings.keep_stats,
+            );
+            let meta = TranscriptMeta {
+                text,
+                word_count,
+                duration_secs: duration,
+                wpm,
+                app_name: dictation.target.name,
+                app_icon: dictation.target.icon_data_url,
+                copied_only: !can_auto_paste && paste_result.is_ok(),
+            };
+            let _ = app.emit("transcript_meta", &meta);
+            let _ = app.emit("transcript_done", &meta.text);
+            if let Err(e) = paste_result {
+                let _ = app.emit("recording_state", format!("error:{e}"));
+            } else {
+                let _ = app.emit("play_done_sound", ());
+            }
+        }
+        Err(TranscriptionError {
+            code: "ERR_NO_SPEECH",
+            ..
+        }) => {
+            let _ = app.emit("recording_state", "error:ERR_NO_SPEECH");
+        }
+        Err(error) => {
+            let failed = FailedDictation {
+                dictation,
+                code: error.code,
+                retry_at: error
+                    .retry_after
+                    .and_then(|wait| Instant::now().checked_add(wait)),
+            };
+            let event = failed.pill_event();
+            *state.failed_dictation.lock().unwrap() = Some(failed);
+            let _ = app.emit("recording_state", event);
+        }
+    }
+    state.hotkey_mgr.finish();
+}
+
+#[tauri::command]
+fn open_api_key_settings(app: tauri::AppHandle) {
+    bring_main_window_to_front(&app);
+    let _ = app.emit("navigate_tab", "api_key");
 }
 
 #[tauri::command]
@@ -744,13 +864,11 @@ pub fn run() {
     let app_handle_for_audio: Arc<Mutex<Option<tauri::AppHandle>>> = Arc::new(Mutex::new(None));
 
     let handle_level = Arc::clone(&app_handle_for_audio);
-    let on_level = move |level: f32| {
+    let on_level = move |level: f32, bands: [f32; 5]| {
         if let Ok(lock) = handle_level.lock() {
             if let Some(handle) = lock.as_ref() {
-                let _ = handle.emit("mic_level", level);
-                if let Some(pill_win) = handle.get_webview_window("pill") {
-                    let _ = pill_win.emit("mic_level", level);
-                }
+                let _ = handle.emit_to("main", "mic_level", level);
+                let _ = handle.emit_to("pill", "mic_bands", bands);
             }
         }
     };
@@ -764,17 +882,8 @@ pub fn run() {
         }
     };
 
-    let handle_autostop = Arc::clone(&app_handle_for_audio);
     let hotkey_mgr_autostop = Arc::clone(&hotkey_mgr);
-    let on_autostop = move || {
-        hotkey_mgr_autostop.set_engine_state(EngineState::Processing);
-        if let Ok(lock) = handle_autostop.try_lock() {
-            if let Some(handle) = lock.as_ref() {
-                let _ = handle.emit("max_duration_reached", ());
-                let _ = handle.emit("recording_state", "processing");
-            }
-        }
-    };
+    let on_autostop = move || hotkey_mgr_autostop.force_stop();
 
     let recorder = Arc::new(AudioRecorder::new(on_level, on_countdown, on_autostop));
 
@@ -787,7 +896,7 @@ pub fn run() {
         settings: Mutex::new(initial_settings.clone()),
         db: Arc::clone(&db),
         tray_lang_items: Mutex::new(None),
-        captured_app: Mutex::new(None),
+        failed_dictation: Mutex::new(None),
         is_autostart: is_autostart_launch,
     };
 
@@ -903,22 +1012,20 @@ pub fn run() {
                     }
                     _ => {}
                 })
-                .on_tray_icon_event(|tray, event| {
-                    match event {
-                        tauri::tray::TrayIconEvent::Click {
-                            button: tauri::tray::MouseButton::Left,
-                            button_state: tauri::tray::MouseButtonState::Up,
-                            ..
-                        }
-                        | tauri::tray::TrayIconEvent::Click {
-                            button: tauri::tray::MouseButton::Right,
-                            button_state: tauri::tray::MouseButtonState::Up,
-                            ..
-                        } => {
-                            toggle_tray_popup(tray.app_handle());
-                        }
-                        _ => {}
+                .on_tray_icon_event(|tray, event| match event {
+                    tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
                     }
+                    | tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Right,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } => {
+                        toggle_tray_popup(tray.app_handle());
+                    }
+                    _ => {}
                 })
                 .build(app)?;
 
@@ -945,169 +1052,106 @@ pub fn run() {
                     .build()
                     .unwrap();
 
+                let mut captured_app = None;
                 while let Ok(event) = rx.recv() {
                     let app_state = handle_worker.state::<AppState>();
                     match event {
                         HotkeyEvent::StartCandidate => {
-                            // Section 4.5: Open microphone first before showing UI
-                            let mic_device = {
-                                let s = app_state.settings.lock().unwrap();
-                                s.microphone_device.clone()
-                            };
-                            let dev_opt = if mic_device == "System default" || mic_device.is_empty() {
-                                None
-                            } else {
-                                Some(mic_device)
-                            };
-
-                            let start_res = app_state.recorder.start(dev_opt);
-                            if let Err(e) = start_res {
-                                app_state.hotkey_mgr.set_engine_state(EngineState::Idle);
-                                let _ = handle_worker.emit("recording_state", format!("error:{e}"));
-                                if let Some(pill_win) = handle_worker.get_webview_window("pill") {
-                                    let _ = pill_win.show();
-                                }
-                                continue;
-                            }
-
-                            // Capture the active application AT HOTKEY PRESS (Section 2.5)
-                            let current_app = tracker_worker.get_current_app();
-                            *app_state.captured_app.lock().unwrap() = Some(current_app.clone());
-                            let _ = handle_worker.emit("foreground_app_changed", &current_app);
-                        }
-
-                        HotkeyEvent::StartConfirmed => {
-                            // Past tap threshold: show pill and emit recording
-                            if let Some(pill_win) = handle_worker.get_webview_window("pill") {
-                                let _ = pill_win.show();
-                            }
-                            let _ = handle_worker.emit("recording_state", "recording");
-                            let _ = handle_worker.emit("play_start_sound", ());
-                        }
-
-                        HotkeyEvent::TapIgnored => {
-                            // Accidental short tap: cancel audio, no pill shown, no API call
-                            app_state.recorder.cancel();
-                            app_state.hotkey_mgr.set_engine_state(EngineState::Idle);
-                        }
-
-                        HotkeyEvent::Stop => {
-                            let _ = handle_worker.emit("recording_state", "processing");
-
-                            let wav_opt = match app_state.recorder.stop() {
-                                Ok(opt) => opt,
-                                Err(err) => {
-                                    app_state.hotkey_mgr.set_engine_state(EngineState::Idle);
-                                    let _ = handle_worker.emit("recording_state", format!("error:{err}"));
-                                    continue;
-                                }
-                            };
-
-                            let wav_bytes = match wav_opt {
-                                Some(b) => b,
-                                None => {
-                                    // Too short or empty
-                                    app_state.hotkey_mgr.set_engine_state(EngineState::Idle);
-                                    let _ = handle_worker.emit("recording_state", "error:ERR_NO_SPEECH: Recording was too short. Hold and speak clearly.");
-                                    continue;
-                                }
-                            };
-
-                            let key = {
-                                let k = app_state.api_key.lock().unwrap().clone();
-                                if !k.is_empty() {
-                                    k
-                                } else {
-                                    credentials::get_api_key().unwrap_or_default()
-                                }
-                            };
-
-                            if key.is_empty() {
-                                app_state.hotkey_mgr.set_engine_state(EngineState::Idle);
-                                let _ = handle_worker.emit("recording_state", "error:ERR_NO_API_KEY: Please configure your Groq API key.");
-                                bring_main_window_to_front(&handle_worker);
-                                let _ = handle_worker.emit("navigate_tab", "api_key");
-                                continue;
-                            }
-
-                            let lang = app_state.language.lock().unwrap().clone();
-                            let captured_app = app_state
-                                .captured_app
+                            // Do not overwrite the recoverable clip or hit the provider again
+                            // while its Retry-After window is still active.
+                            let cooldown_event = app_state
+                                .failed_dictation
                                 .lock()
                                 .unwrap()
-                                .clone()
-                                .unwrap_or_else(|| tracker_worker.get_current_app());
-
-                            let settings_clone = app_state.settings.lock().unwrap().clone();
-                            let handle_async = handle_worker.clone();
-                            let db_async = Arc::clone(&app_state.db);
-                            let hotkey_mgr_async = Arc::clone(&app_state.hotkey_mgr);
-                            let duration = app_state.recorder.get_last_duration();
-
-                            // Asynchronous transcription & paste task: hotkey event loop is NEVER blocked!
-                            rt.spawn(async move {
-                                match transcriber::transcribe(wav_bytes, &key, &lang).await {
-                                    Ok(text) => {
-
-                                        // 1. Paste into target window
-                                        let paste_res = paster::paste_text(
-                                            &text,
-                                            captured_app.hwnd,
-                                            settings_clone.auto_paste,
-                                        );
-
-                                        if let Err(e) = paste_res {
-                                            let _ = handle_async.emit("recording_state", format!("error:{e}"));
-                                        }
-
-                                        let word_count = text.split_whitespace().count();
-                                        let wpm = if duration >= 0.5 {
-                                            ((word_count as f32 / duration) * 60.0).round() as u32
-                                        } else {
-                                            0
-                                        };
-
-                                        // 2. Save to SQLite database
-                                        let _ = db_async.save_record(
-                                            &text,
-                                            word_count,
-                                            duration,
-                                            wpm,
-                                            &captured_app.name,
-                                            captured_app.icon_data_url.as_deref(),
-                                            &lang,
-                                            settings_clone.save_history,
-                                            settings_clone.keep_stats,
-                                        );
-
-                                        let meta = TranscriptMeta {
-                                            text: text.clone(),
-                                            word_count,
-                                            duration_secs: duration,
-                                            wpm,
-                                            app_name: captured_app.name,
-                                            app_icon: captured_app.icon_data_url,
-                                        };
-
-                                        let _ = handle_async.emit("transcript_meta", &meta);
-                                        let _ = handle_async.emit("transcript_done", &text);
-                                        let _ = handle_async.emit("play_done_sound", ());
-                                    }
-                                    Err(e) => {
-                                        let _ = handle_async.emit("recording_state", format!("error:{e}"));
-                                    }
-                                }
-                                hotkey_mgr_async.set_engine_state(EngineState::Idle);
-                            });
-                        }
-
-                        HotkeyEvent::Cancel => {
-                            app_state.recorder.cancel();
-                            app_state.hotkey_mgr.set_engine_state(EngineState::Idle);
-                            let _ = handle_worker.emit("recording_state", "cancelled");
-                            if let Some(pill_win) = handle_worker.get_webview_window("pill") {
-                                let _ = pill_win.hide();
+                                .as_ref()
+                                .filter(|failed| failed.wait_seconds() > 0)
+                                .map(FailedDictation::pill_event);
+                            if let Some(event) = cooldown_event {
+                                show_pill(&handle_worker);
+                                let _ = handle_worker.emit("recording_state", event);
+                                app_state.hotkey_mgr.start_failed();
+                                continue;
                             }
+                            let mic_device =
+                                app_state.settings.lock().unwrap().microphone_device.clone();
+                            let dev_opt = (mic_device != "System default"
+                                && !mic_device.is_empty())
+                            .then_some(mic_device);
+                            // Remember the target before microphone setup can delay us.
+                            let target = tracker_worker.get_current_app();
+                            match app_state.recorder.start(dev_opt) {
+                                Ok(()) => {
+                                    let _ = handle_worker.emit("dictation_target", &target);
+                                    captured_app = Some(target);
+                                }
+                                Err(e) => {
+                                    captured_app = None;
+                                    show_pill(&handle_worker);
+                                    let _ =
+                                        handle_worker.emit("recording_state", format!("error:{e}"));
+                                    app_state.hotkey_mgr.start_failed();
+                                }
+                            }
+                        }
+                        HotkeyEvent::StartConfirmed => {
+                            if captured_app.is_some() {
+                                show_pill(&handle_worker);
+                                let _ = handle_worker.emit("recording_state", "recording");
+                                let _ = handle_worker.emit("play_start_sound", ());
+                            }
+                        }
+                        HotkeyEvent::TapIgnored | HotkeyEvent::Cancel => {
+                            if captured_app.take().is_some() {
+                                app_state.recorder.cancel();
+                                if event == HotkeyEvent::Cancel {
+                                    let _ = handle_worker.emit("recording_state", "cancelled");
+                                }
+                            }
+                            app_state.hotkey_mgr.finish();
+                        }
+                        HotkeyEvent::Stop => {
+                            let Some(target) = captured_app.take() else {
+                                app_state.hotkey_mgr.finish();
+                                continue;
+                            };
+                            let _ = handle_worker.emit("recording_state", "processing");
+                            let wav = match app_state.recorder.stop() {
+                                Ok(Some(wav)) => wav,
+                                result => {
+                                    let error =
+                                        result.err().unwrap_or_else(|| "ERR_NO_SPEECH".into());
+                                    let _ = handle_worker
+                                        .emit("recording_state", format!("error:{error}"));
+                                    app_state.hotkey_mgr.finish();
+                                    continue;
+                                }
+                            };
+                            // A newly submitted clip replaces the single recovery slot.
+                            app_state.failed_dictation.lock().unwrap().take();
+                            let dictation = Dictation {
+                                input: DictationInput::Audio(wav),
+                                language: app_state.language.lock().unwrap().clone(),
+                                target,
+                                duration: app_state.recorder.get_last_duration(),
+                            };
+                            rt.spawn(process_dictation(handle_worker.clone(), dictation, false));
+                        }
+                        HotkeyEvent::Retry => {
+                            let mut slot = app_state.failed_dictation.lock().unwrap();
+                            if let Some(failed) = slot.as_ref().filter(|d| d.wait_seconds() > 0) {
+                                let _ = handle_worker.emit("recording_state", failed.pill_event());
+                            } else if let Some(failed) = slot.take() {
+                                drop(slot);
+                                show_pill(&handle_worker);
+                                let _ = handle_worker.emit("recording_state", "processing");
+                                rt.spawn(process_dictation(
+                                    handle_worker.clone(),
+                                    failed.dictation,
+                                    true,
+                                ));
+                                continue;
+                            }
+                            app_state.hotkey_mgr.finish();
                         }
                     }
                 }
@@ -1131,6 +1175,7 @@ pub fn run() {
             save_pill_position,
             start_pill_drag,
             open_settings_window,
+            open_api_key_settings,
             is_autostart_boot,
             splash_open_settings,
             splash_continue_background,
@@ -1139,6 +1184,8 @@ pub fn run() {
             close_window,
             hide_pill_window,
             cancel_recording,
+            retry_dictation,
+            discard_failed_dictation,
             get_history,
             delete_history_item,
             clear_history,

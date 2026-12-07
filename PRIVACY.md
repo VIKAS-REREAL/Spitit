@@ -1,6 +1,6 @@
 # Spitit Privacy Policy
 
-**Last Updated:** October 12, 2026
+**Last Updated:** December 7, 2026
 
 Spitit is designed with a strict **local-first, zero-telemetry architecture**. We believe in radical transparency: your voice and your data belong to you. This policy explains plainly what leaves your machine, what stays local, and how your data is handled.
 
@@ -21,7 +21,8 @@ When you press your dictation hotkey and speak:
 
 1. **Audio Data**: Your microphone captures audio strictly while the hotkey is active. Raw audio is converted in-memory into 16 kHz mono WAV samples and streamed directly to **Groq Cloud API** (`api.groq.com`) over HTTPS (TLS 1.3).
 2. **Your Personal API Key**: Your Groq API key is included in the HTTP Authorization header sent directly to Groq.
-3. **Third-Party Processing**: Your audio is processed under Groq's Terms of Service and Privacy Policy. REREAL never receives, intercepts, or proxies this audio.
+3. **Hinglish Mode**: If the initial Whisper transcript needs romanization, that text is also sent to Groq's text model to write Hindi in Roman letters while preserving English words. It is not sent to a second provider.
+4. **Third-Party Processing**: Your audio is processed under Groq's Terms of Service and Privacy Policy. REREAL never receives, intercepts, or proxies this audio.
    - [Groq Privacy Policy](https://groq.com/privacy-policy/)
    - [Groq Acceptable Use Policy](https://groq.com/acceptable-use-policy/)
 
@@ -36,6 +37,7 @@ When you press your dictation hotkey and speak:
 3. **Usage Statistics**: Word counts, dictation duration (seconds), and calculated WPM are logged locally in SQLite to display your personal productivity dashboard.
 4. **Foreground Window Metadata**: Spitit queries the active window title and process icon (`GetForegroundWindow` / `GetWindowThreadProcessId`) solely to display the current application icon inside the status pill and track per-app usage stats locally. **Spitit does not read window content, document text, or background processes.**
 5. **Application Settings**: Hotkey preferences, UI mode, audio thresholds, and language preferences are stored locally in the local SQLite database.
+6. **Retry Buffer**: The latest failed submission is held in memory only, either as WAV audio or as the initial transcript if only Hinglish conversion failed. It is never written to disk or resent automatically. Retrying successfully, discarding it, quitting the app, or submitting a replacement dictation clears it.
 
 ---
 
