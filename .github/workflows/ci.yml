@@ -16,10 +16,50 @@ on:
       - "README.md"
       - "docs/**"
   workflow_dispatch:
+    inputs:
+      portable_only:
+        description: Build just a portable Windows EXE for manual testing (no release)
+        type: boolean
+        default: false
 
 jobs:
+  portable-test-build:
+    name: Portable Windows Test Executable
+    if: github.event_name == 'workflow_dispatch' && inputs.portable_only
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> src-tauri/target"
+          key: portable-test
+      - run: npm ci
+      - name: Build portable EXE without installer packaging
+        run: npm run tauri -- build --no-bundle
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      - name: Name executable with its source commit
+        shell: pwsh
+        run: |
+          $sha = $env:GITHUB_SHA.Substring(0, 7)
+          New-Item -ItemType Directory -Path test-exe
+          Copy-Item src-tauri/target/release/spitit-v3.exe "test-exe/Spitit-test-$sha.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spitit-portable-test
+          path: test-exe/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
   lint-test-and-build:
     name: Build & Package Windows Application
+    if: github.event_name != 'workflow_dispatch' || !inputs.portable_only
     runs-on: windows-latest
 
     steps:
