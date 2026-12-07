@@ -232,3 +232,7 @@
   width: 16px;
   height: 16px;
 }
+
+.tp-item:disabled { cursor: default; opacity: .6; }
+.tp-item:disabled:hover { background: transparent; }
+.tp-error { padding: 3px 9px; color: #ff9b97; font-size: 10.5px; line-height: 1.25; }

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "tray-popup",
+  "description": "Allow the tray popup to listen for saved preference changes",
+  "windows": ["tray_popup"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

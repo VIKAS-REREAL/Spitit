@@ -1,33 +1,46 @@
 import { QUICK_PRESETS, presetName } from "./dictationPresets";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./components/TrayPopup.css";
 
-interface UserSettings {
+interface TrayPreferences {
   language: string;
   quiet_voice: boolean;
 }
 
 export default function TrayPopupWindow() {
-  const [language, setLanguage] = useState<string>("en");
-  const [quietVoice, setQuietVoice] = useState(false);
+  const [prefs, setPrefs] = useState<TrayPreferences | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
   const [visible, setVisible] = useState(false);
+  const refreshVersion = useRef(0);
+  const writeInProgress = useRef(false);
+
+  const refreshPreferences = async () => {
+    if (writeInProgress.current) return;
+    const version = ++refreshVersion.current;
+    try {
+      const current = await invoke<TrayPreferences>("get_tray_preferences");
+      if (version === refreshVersion.current) {
+        setPrefs(current);
+        setError("");
+      }
+    } catch {
+      if (version === refreshVersion.current) setError("Couldn’t load preferences. Reopen the menu to try again.");
+    }
+  };
 
   useEffect(() => {
-    invoke<UserSettings>("get_all_settings")
-      .then((s) => {
-        if (s) { setLanguage(s.language); setQuietVoice(s.quiet_voice); }
-      })
-      .catch(() => {});
-
-    // Trigger entry animation after mount
     const t = setTimeout(() => setVisible(true), 10);
-
-    const unlistenSettings = listen<UserSettings>("settings_updated", ({ payload }) => {
-      setLanguage(payload.language);
-      setQuietVoice(payload.quiet_voice);
+    const subscription = listen<TrayPreferences>("settings_updated", ({ payload }) => {
+      // Discard a potentially older read that started before this event.
+      ++refreshVersion.current;
+      setPrefs(payload);
     });
+    // A hidden popup stays mounted, so also reload on each open/focus.
+    window.addEventListener("focus", refreshPreferences);
+    subscription.then(refreshPreferences, refreshPreferences);
 
     const onBlur = () => {
       invoke("hide_tray_popup").catch(() => {});
@@ -36,16 +49,29 @@ export default function TrayPopupWindow() {
 
     return () => {
       clearTimeout(t);
-      unlistenSettings.then((fn) => fn());
+      ++refreshVersion.current;
+      subscription.then((unlisten) => unlisten(), () => {});
+      window.removeEventListener("focus", refreshPreferences);
       window.removeEventListener("blur", onBlur);
     };
   }, []);
 
-  const handleSelectLanguage = async (newLang: string) => {
+  const savePreference = async (command: string, args: { language: string } | { quietVoice: boolean }) => {
+    if (writeInProgress.current) return;
+    writeInProgress.current = true;
+    ++refreshVersion.current;
+    setSaving(true);
+    setError("");
     try {
-      await invoke("set_app_language", { language: newLang });
-    } catch {}
-    await invoke("hide_tray_popup").catch(() => {});
+      // Use the persisted response rather than relying on an event to update the checkmark.
+      const confirmed = await invoke<TrayPreferences>(command, args);
+      setPrefs(confirmed);
+    } catch {
+      setError("Couldn’t save that change. Please try again.");
+    } finally {
+      writeInProgress.current = false;
+      setSaving(false);
+    }
   };
 
   const handleOpenSettings = async () => {
@@ -56,6 +82,10 @@ export default function TrayPopupWindow() {
   const handleQuit = async () => {
     await invoke("exit_app").catch(() => {});
   };
+
+  const language = prefs?.language;
+  const quietVoice = prefs?.quiet_voice ?? false;
+  const controlsDisabled = !prefs || saving;
 
   return (
     <div className="tp-root">
@@ -73,22 +103,25 @@ export default function TrayPopupWindow() {
           </div>
         </div>
 
-        <div className="tp-section-label">Preset{!QUICK_PRESETS.some((p) => p.id === language) ? ` · ${presetName(language)}` : ""}</div>
+        <div className="tp-section-label">Preset{language && !QUICK_PRESETS.some((p) => p.id === language) ? ` · ${presetName(language)}` : ""}</div>
         {QUICK_PRESETS.map((preset) => (
           <button key={preset.id} className={`tp-item ${language === preset.id ? "tp-item--active" : ""}`}
-            aria-pressed={language === preset.id} onClick={() => handleSelectLanguage(preset.id)}>
+            aria-pressed={language === preset.id} disabled={controlsDisabled}
+            onClick={() => savePreference("set_app_language", { language: preset.id })}>
             <span className="tp-item-left"><span className="tp-item-label">{preset.name}</span></span>
             {language === preset.id && <span className="tp-check" aria-hidden="true">✓</span>}
           </button>
         ))}
         <div className="tp-sep" />
         <div className="tp-section-label">Microphone</div>
-        <button className={`tp-item ${quietVoice ? "tp-item--active" : ""}`} aria-pressed={quietVoice}
-          onClick={() => invoke("set_quiet_voice", { quietVoice: !quietVoice }).catch(() => {})}>
+        <button className={`tp-item ${quietVoice ? "tp-item--active" : ""}`} aria-pressed={quietVoice} disabled={controlsDisabled}
+          onClick={() => savePreference("set_quiet_voice", { quietVoice: !quietVoice })}>
           <span className="tp-item-left"><span className="tp-item-label">Quiet Voice</span></span>
-          <span className="tp-item-sub">{quietVoice ? "On" : "Off"}</span>
+          <span className="tp-item-sub">{!prefs ? "—" : quietVoice ? "On" : "Off"}</span>
         </button>
         <div className="tp-sep" />
+
+        {error && <div className="tp-error" role="alert">{error}</div>}
 
         {/* ── Actions ── */}
         <button className="tp-item" onClick={handleOpenSettings}>

@@ -158,6 +158,8 @@ export default function App() {
   // Hardware & Windows state
   const [micList, setMicList] = useState<AudioDeviceInfo[]>([]);
   const [liveMicLevel, setLiveMicLevel] = useState<number>(0);
+  const [quietSaving, setQuietSaving] = useState(false);
+  const [quietSaveError, setQuietSaveError] = useState(false);
   const [isClipHistoryOn, setIsClipHistoryOn] = useState<boolean>(true);
   const [testDictationText, setTestDictationText] = useState("");
 
@@ -273,6 +275,19 @@ export default function App() {
     const next = { ...settings, [key]: value };
     setSettings(next);
     invoke("save_all_settings", { newSettings: next }).catch(() => {});
+  };
+
+  const changeQuietVoice = async (quietVoice: boolean) => {
+    setQuietSaving(true);
+    setQuietSaveError(false);
+    try {
+      const saved = await invoke<{ quiet_voice: boolean }>("set_quiet_voice", { quietVoice });
+      setSettings((current) => ({ ...current, quiet_voice: saved.quiet_voice }));
+    } catch {
+      setQuietSaveError(true);
+    } finally {
+      setQuietSaving(false);
+    }
   };
 
   const handleTestKey = async () => {
@@ -1061,6 +1076,20 @@ export default function App() {
               </div>
 
               <div className="win-card">
+                <div className="win-card-row">
+                  <div>
+                    <h3 className="win-card-title">Quiet Voice</h3>
+                    <p className="win-card-desc">Helps capture softer speech. Synced with the tray; applies to your next recording.</p>
+                    {quietSaveError && <p className="win-card-desc" role="alert">Couldn’t save Quiet Voice. Try again.</p>}
+                  </div>
+                  <label className="win-switch">
+                    <input type="checkbox" aria-label="Quiet Voice" checked={settings.quiet_voice}
+                      disabled={quietSaving} onChange={(e) => changeQuietVoice(e.target.checked)} />
+                    <span className="win-slider" />
+                  </label>
+                </div>
+                <div className="win-divider" />
+
                 {/* Completion Sound Toggle */}
                 <div className="win-card-row">
                   <div>
@@ -1385,7 +1414,7 @@ export default function App() {
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <div>
                       <h3 className="win-card-title">Microphone Device</h3>
-                      <p className="win-card-desc">Prefer the built-in mic, follow Windows, or select another input. Quiet Voice is in the tray.</p>
+                      <p className="win-card-desc">Prefer the built-in mic, follow Windows, or select another input. Quiet Voice is in the tray and Sound settings.</p>
                     </div>
                     <button
                       className="win-btn-secondary small"

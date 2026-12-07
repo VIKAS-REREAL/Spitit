@@ -414,19 +414,34 @@ fn get_hotkey_presets() -> Vec<hotkey::HotkeyPresetInfo> {
     hotkey::get_presets_list()
 }
 
+#[derive(Serialize)]
+struct TrayPreferences {
+    language: String,
+    quiet_voice: bool,
+}
+
+impl From<&UserSettings> for TrayPreferences {
+    fn from(settings: &UserSettings) -> Self {
+        Self {
+            language: settings.language.clone(),
+            quiet_voice: settings.quiet_voice,
+        }
+    }
+}
+
+#[tauri::command]
+fn get_tray_preferences(state: tauri::State<AppState>) -> TrayPreferences {
+    let settings = state.settings.lock().unwrap();
+    TrayPreferences::from(&*settings)
+}
+
 #[tauri::command]
 fn set_app_language(
     state: tauri::State<AppState>,
     app: tauri::AppHandle,
     language: String,
-) -> Result<(), String> {
-    let mut settings = state.settings.lock().unwrap();
-    let mut next = settings.clone();
-    next.language = language;
-    settings::save_settings(&next)?;
-    *settings = next;
-    publish_preferences(&app, &state, &settings);
-    Ok(())
+) -> Result<TrayPreferences, String> {
+    save_tray_preference(&state, &app, |next| next.language = language)
 }
 
 #[tauri::command]
@@ -434,14 +449,22 @@ fn set_quiet_voice(
     state: tauri::State<AppState>,
     app: tauri::AppHandle,
     quiet_voice: bool,
-) -> Result<(), String> {
+) -> Result<TrayPreferences, String> {
+    save_tray_preference(&state, &app, |next| next.quiet_voice = quiet_voice)
+}
+
+fn save_tray_preference(
+    state: &AppState,
+    app: &tauri::AppHandle,
+    update: impl FnOnce(&mut UserSettings),
+) -> Result<TrayPreferences, String> {
     let mut settings = state.settings.lock().unwrap();
     let mut next = settings.clone();
-    next.quiet_voice = quiet_voice;
+    update(&mut next);
     settings::save_settings(&next)?;
     *settings = next;
-    publish_preferences(&app, &state, &settings);
-    Ok(())
+    publish_preferences(app, state, &settings);
+    Ok(TrayPreferences::from(&*settings))
 }
 
 #[tauri::command]
@@ -1104,8 +1127,9 @@ pub fn run() {
                     }
                     "quiet_voice" => {
                         let state = app.state::<AppState>();
-                        let enabled = state.settings.lock().unwrap().quiet_voice;
-                        let _ = set_quiet_voice(state, app.clone(), !enabled);
+                        let _ = save_tray_preference(&state, app, |next| {
+                            next.quiet_voice = !next.quiet_voice;
+                        });
                     }
                     "quit" => {
                         std::process::exit(0);
@@ -1294,6 +1318,7 @@ pub fn run() {
             get_hotkey_presets,
             set_app_language,
             set_quiet_voice,
+            get_tray_preferences,
             show_tray_popup,
             hide_tray_popup,
             toggle_tray_popup_cmd,

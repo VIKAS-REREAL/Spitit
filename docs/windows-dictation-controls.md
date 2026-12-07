@@ -2,7 +2,7 @@
 
 ## Quiet Voice
 
-Use **Quiet Voice** in the tray before a recording. It is off by default, applies to all microphones when enabled, and only changes the next recording. It checks brief audio windows rather than rejecting a clip by overall loudness, keeps the original edges, and applies bounded gain locally before upload. It does not run a continuous denoiser or improve audio the microphone never captured. In quiet rooms, compare Standard and Quiet Voice on the same soft sentence; also try a long pause and make sure fan/keyboard noise is not recognized as speech.
+Use **Quiet Voice** in the tray or **Sound & Pill** settings before a recording. The tray stays open so you can see the saved On/Off state and selected preset; reopen it to verify changes made in settings. It is off by default, applies to all microphones when enabled, and only changes the next recording. It checks brief audio windows rather than rejecting a clip by overall loudness, keeps the original edges, and applies bounded gain locally before upload. It does not run a continuous denoiser or improve audio the microphone never captured. In quiet rooms, compare Standard and Quiet Voice on the same soft sentence; also try a long pause and make sure fan/keyboard noise is not recognized as speech.
 
 The default input is **Built-in mic (preferred)**. Spitit selects a likely built-in endpoint by its Windows label (for example, Microphone Array), falling back to **System default** if there is no recognizable candidate. Windows does not offer a universal “near the camera” label; under System settings, explicitly select the mic if the guessed endpoint isn't the one you expect.
 
