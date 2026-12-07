@@ -26,7 +26,7 @@ use tauri::{
 };
 use transcriber::{DictationInput, TranscriptionError};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
     MONITOR_DEFAULTTOPRIMARY,
@@ -38,10 +38,10 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetSystemMetrics, GetWindowLongW, SetForegroundWindow, SetWindowLongW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    BringWindowToTop, GetSystemMetrics, GetWindowLongW, GetWindowRect, SetForegroundWindow,
+    SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
 };
 
 #[derive(Serialize, Clone)]
@@ -58,12 +58,12 @@ pub struct TranscriptMeta {
 struct AppState {
     recorder: Arc<AudioRecorder>,
     hotkey_mgr: Arc<HotkeyManager>,
-    language: Mutex<String>,
     _app_tracker: Arc<AppTracker>,
     api_key: Mutex<String>,
     settings: Mutex<UserSettings>,
     db: Arc<DbManager>,
-    tray_lang_items: Mutex<Option<(CheckMenuItem<Wry>, CheckMenuItem<Wry>)>>,
+    tray_checks: Mutex<Vec<(&'static str, CheckMenuItem<Wry>)>>,
+    compact_pill_pos: Mutex<Option<(i32, i32)>>,
     failed_dictation: Mutex<Option<FailedDictation>>,
     is_autostart: bool,
 }
@@ -390,18 +390,23 @@ fn save_all_settings(
         new_settings.minimum_hold_time_ms,
     );
 
-    *state.language.lock().unwrap() = new_settings.language.clone();
-    *state.settings.lock().unwrap() = new_settings.clone();
+    let mut settings = state.settings.lock().unwrap();
+    settings::save_settings(&new_settings)?;
+    *settings = new_settings;
+    publish_preferences(&app, &state, &settings);
+    Ok(())
+}
 
-    let _ = app.emit("settings_updated", &new_settings);
-    let _ = app.emit("language_changed", &new_settings.language);
-    let tray_items = state.tray_lang_items.lock().unwrap().clone();
-    if let Some((en_item, hi_item)) = tray_items {
-        let is_en = new_settings.language != "hinglish";
-        let _ = en_item.set_checked(is_en);
-        let _ = hi_item.set_checked(!is_en);
+fn publish_preferences(app: &tauri::AppHandle, state: &AppState, settings: &UserSettings) {
+    let _ = app.emit("settings_updated", settings);
+    let _ = app.emit("language_changed", &settings.language);
+    for (id, item) in state.tray_checks.lock().unwrap().iter() {
+        let _ = item.set_checked(if *id == "quiet_voice" {
+            settings.quiet_voice
+        } else {
+            *id == settings.language
+        });
     }
-    settings::save_settings(&new_settings)
 }
 
 #[tauri::command]
@@ -415,18 +420,27 @@ fn set_app_language(
     app: tauri::AppHandle,
     language: String,
 ) -> Result<(), String> {
-    *state.language.lock().unwrap() = language.clone();
-    let mut s = state.settings.lock().unwrap();
-    s.language = language.clone();
-    let _ = settings::save_settings(&s);
-    let _ = app.emit("language_changed", &language);
-    let _ = app.emit("settings_updated", &*s);
-    let tray_items = state.tray_lang_items.lock().unwrap().clone();
-    if let Some((en_item, hi_item)) = tray_items {
-        let is_en = language != "hinglish";
-        let _ = en_item.set_checked(is_en);
-        let _ = hi_item.set_checked(!is_en);
-    }
+    let mut settings = state.settings.lock().unwrap();
+    let mut next = settings.clone();
+    next.language = language;
+    settings::save_settings(&next)?;
+    *settings = next;
+    publish_preferences(&app, &state, &settings);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_quiet_voice(
+    state: tauri::State<AppState>,
+    app: tauri::AppHandle,
+    quiet_voice: bool,
+) -> Result<(), String> {
+    let mut settings = state.settings.lock().unwrap();
+    let mut next = settings.clone();
+    next.quiet_voice = quiet_voice;
+    settings::save_settings(&next)?;
+    *settings = next;
+    publish_preferences(&app, &state, &settings);
     Ok(())
 }
 
@@ -472,7 +486,8 @@ fn show_tray_popup_window(app: &tauri::AppHandle) {
             let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
         }
         let x = (pt.x - 220).max(10);
-        let y = (pt.y - 250).max(10);
+        let height = popup.outer_size().map(|s| s.height as i32).unwrap_or(326);
+        let y = (pt.y - height - 10).max(10);
         let _ = popup.set_position(tauri::Position::Physical(tauri::PhysicalPosition { x, y }));
         let _ = popup.show();
         let _ = popup.set_focus();
@@ -686,8 +701,62 @@ fn reset_stats(state: tauri::State<AppState>) -> Result<(), String> {
     state.db.reset_stats()
 }
 
+/// Resize only for an expanded error. The compact anchor stays fixed and we grow
+/// upward from it, so an error never spills below the default taskbar position.
+#[tauri::command]
+fn set_pill_layout(app: tauri::AppHandle, expanded: bool, pass_through: bool) {
+    let Some(win) = app.get_webview_window("pill") else {
+        return;
+    };
+    let _ = win.set_ignore_cursor_events(pass_through);
+    let state = app.state::<AppState>();
+    let mut anchor = state.compact_pill_pos.lock().unwrap();
+    let Ok(raw) = win.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(raw.0 as _);
+    unsafe {
+        let scale = (GetDpiForWindow(hwnd) as f32 / 96.0).max(1.0);
+        let dimensions = |w: f32, h: f32| ((w * scale).round() as i32, (h * scale).round() as i32);
+        let (small_w, small_h) = dimensions(148.0, 32.0);
+        if expanded {
+            if anchor.is_some() {
+                return;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return;
+            }
+            let (w, h) = dimensions(330.0, 144.0);
+            let mut x = rect.left - (w - small_w) / 2;
+            let mut y = rect.top - (h - small_h);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                x = x.clamp(
+                    info.rcWork.left,
+                    (info.rcWork.right - w).max(info.rcWork.left),
+                );
+                y = y.clamp(
+                    info.rcWork.top,
+                    (info.rcWork.bottom - h).max(info.rcWork.top),
+                );
+            }
+            if SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE).is_ok() {
+                *anchor = Some((rect.left, rect.top));
+            }
+        } else if let Some((x, y)) = anchor.take() {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, small_w, small_h, SWP_NOACTIVATE);
+        }
+    }
+}
+
 #[tauri::command]
 fn hide_pill_window(app: tauri::AppHandle) -> Result<(), String> {
+    set_pill_layout(app.clone(), false, false);
     if let Some(win) = app.get_webview_window("pill") {
         if let Ok(pos) = win.outer_position() {
             if let Some(state) = app.try_state::<AppState>() {
@@ -722,6 +791,16 @@ fn discard_failed_dictation(state: tauri::State<AppState>) {
     state.failed_dictation.lock().unwrap().take();
 }
 
+#[tauri::command]
+fn copy_failed_raw(state: tauri::State<AppState>) -> Result<(), String> {
+    let slot = state.failed_dictation.lock().unwrap();
+    let raw = slot
+        .as_ref()
+        .and_then(|failed| failed.dictation.input.raw_english())
+        .ok_or_else(|| "No unformatted English transcript to copy.".to_owned())?;
+    paster::paste_text(raw, 0, false)
+}
+
 struct Dictation {
     input: DictationInput,
     language: String,
@@ -744,7 +823,16 @@ impl FailedDictation {
     }
 
     fn pill_event(&self) -> String {
-        format!("error:retry:{}:{}", self.wait_seconds(), self.code)
+        format!(
+            "error:retry:{}:{}{}",
+            self.wait_seconds(),
+            self.code,
+            if self.dictation.input.raw_english().is_some() {
+                ":raw"
+            } else {
+                ""
+            }
+        )
     }
 }
 
@@ -761,7 +849,7 @@ async fn process_dictation(app: tauri::AppHandle, mut dictation: Dictation, retr
         key = credentials::get_api_key().unwrap_or_default();
     }
     let settings = state.settings.lock().unwrap().clone();
-    // The two provider calls have request/body timeouts (20s + 10s). An error
+    // Provider calls have bounded audio/text timeouts. An error
     // preserves whichever stage was last reached, without an automatic resend.
     match transcriber::transcribe(&mut dictation.input, &key, &dictation.language).await {
         Ok(text) => {
@@ -890,12 +978,12 @@ pub fn run() {
     let app_state = AppState {
         recorder: Arc::clone(&recorder),
         hotkey_mgr: Arc::clone(&hotkey_mgr),
-        language: Mutex::new(initial_settings.language.clone()),
         _app_tracker: Arc::clone(&tracker),
         api_key: Mutex::new(init_key.clone()),
         settings: Mutex::new(initial_settings.clone()),
         db: Arc::clone(&db),
-        tray_lang_items: Mutex::new(None),
+        tray_checks: Mutex::new(Vec::new()),
+        compact_pill_pos: Mutex::new(None),
         failed_dictation: Mutex::new(None),
         is_autostart: is_autostart_launch,
     };
@@ -938,33 +1026,59 @@ pub fn run() {
             // Setup System Tray
             let open_i = MenuItem::with_id(&handle, "open", "Open Spitit", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(&handle)?;
-            let is_en = initial_settings.language != "hinglish";
-            let is_hi = initial_settings.language == "hinglish";
             let lang_en_i = CheckMenuItem::with_id(
                 &handle,
                 "lang_en",
-                "English (Fast)",
+                "English · Raw",
                 true,
-                is_en,
+                initial_settings.language == "en",
+                None::<&str>,
+            )?;
+            let lang_formatted_i = CheckMenuItem::with_id(
+                &handle,
+                "lang_en_formatted",
+                "English · Formatted",
+                true,
+                initial_settings.language == "en_formatted",
                 None::<&str>,
             )?;
             let lang_hinglish_i = CheckMenuItem::with_id(
                 &handle,
                 "lang_hinglish",
-                "Hinglish (AI Enhanced)",
+                "Hinglish",
                 true,
-                is_hi,
+                initial_settings.language == "hinglish",
+                None::<&str>,
+            )?;
+            let quiet_i = CheckMenuItem::with_id(
+                &handle,
+                "quiet_voice",
+                "Quiet Voice",
+                true,
+                initial_settings.quiet_voice,
                 None::<&str>,
             )?;
             let sep2 = PredefinedMenuItem::separator(&handle)?;
             let quit_i = MenuItem::with_id(&handle, "quit", "Quit Spitit", true, None::<&str>)?;
             let menu = Menu::with_items(
                 &handle,
-                &[&open_i, &sep1, &lang_en_i, &lang_hinglish_i, &sep2, &quit_i],
+                &[
+                    &open_i,
+                    &sep1,
+                    &lang_en_i,
+                    &lang_formatted_i,
+                    &lang_hinglish_i,
+                    &sep2,
+                    &quiet_i,
+                    &quit_i,
+                ],
             )?;
-
-            *app.state::<AppState>().tray_lang_items.lock().unwrap() =
-                Some((lang_en_i.clone(), lang_hinglish_i.clone()));
+            *app.state::<AppState>().tray_checks.lock().unwrap() = vec![
+                ("en", lang_en_i),
+                ("en_formatted", lang_formatted_i),
+                ("hinglish", lang_hinglish_i),
+                ("quiet_voice", quiet_i),
+            ];
 
             let mut tray_b = TrayIconBuilder::new()
                 .menu(&menu)
@@ -981,31 +1095,17 @@ pub fn run() {
                     "open" => {
                         bring_main_window_to_front(app);
                     }
-                    "lang_en" => {
-                        let state = app.state::<AppState>();
-                        *state.language.lock().unwrap() = "en".to_string();
-                        let mut s = state.settings.lock().unwrap();
-                        s.language = "en".to_string();
-                        let _ = settings::save_settings(&s);
-                        let _ = app.emit("language_changed", "en");
-                        let tray_items = state.tray_lang_items.lock().unwrap().clone();
-                        if let Some((en_item, hi_item)) = tray_items {
-                            let _ = en_item.set_checked(true);
-                            let _ = hi_item.set_checked(false);
-                        }
+                    id @ ("lang_en" | "lang_en_formatted" | "lang_hinglish") => {
+                        let _ = set_app_language(
+                            app.state::<AppState>(),
+                            app.clone(),
+                            id[5..].to_owned(),
+                        );
                     }
-                    "lang_hinglish" => {
+                    "quiet_voice" => {
                         let state = app.state::<AppState>();
-                        *state.language.lock().unwrap() = "hinglish".to_string();
-                        let mut s = state.settings.lock().unwrap();
-                        s.language = "hinglish".to_string();
-                        let _ = settings::save_settings(&s);
-                        let _ = app.emit("language_changed", "hinglish");
-                        let tray_items = state.tray_lang_items.lock().unwrap().clone();
-                        if let Some((en_item, hi_item)) = tray_items {
-                            let _ = en_item.set_checked(false);
-                            let _ = hi_item.set_checked(true);
-                        }
+                        let enabled = state.settings.lock().unwrap().quiet_voice;
+                        let _ = set_quiet_voice(state, app.clone(), !enabled);
                     }
                     "quit" => {
                         std::process::exit(0);
@@ -1072,17 +1172,15 @@ pub fn run() {
                                 app_state.hotkey_mgr.start_failed();
                                 continue;
                             }
-                            let mic_device =
-                                app_state.settings.lock().unwrap().microphone_device.clone();
-                            let dev_opt = (mic_device != "System default"
-                                && !mic_device.is_empty())
-                            .then_some(mic_device);
-                            // Remember the target before microphone setup can delay us.
+                            let prefs = app_state.settings.lock().unwrap().clone();
                             let target = tracker_worker.get_current_app();
-                            match app_state.recorder.start(dev_opt) {
+                            match app_state
+                                .recorder
+                                .start(prefs.microphone_device, prefs.quiet_voice)
+                            {
                                 Ok(()) => {
                                     let _ = handle_worker.emit("dictation_target", &target);
-                                    captured_app = Some(target);
+                                    captured_app = Some((target, prefs.language));
                                 }
                                 Err(e) => {
                                     captured_app = None;
@@ -1110,7 +1208,7 @@ pub fn run() {
                             app_state.hotkey_mgr.finish();
                         }
                         HotkeyEvent::Stop => {
-                            let Some(target) = captured_app.take() else {
+                            let Some((target, language)) = captured_app.take() else {
                                 app_state.hotkey_mgr.finish();
                                 continue;
                             };
@@ -1130,7 +1228,7 @@ pub fn run() {
                             app_state.failed_dictation.lock().unwrap().take();
                             let dictation = Dictation {
                                 input: DictationInput::Audio(wav),
-                                language: app_state.language.lock().unwrap().clone(),
+                                language,
                                 target,
                                 duration: app_state.recorder.get_last_duration(),
                             };
@@ -1183,6 +1281,8 @@ pub fn run() {
             toggle_maximize_window,
             close_window,
             hide_pill_window,
+            set_pill_layout,
+            copy_failed_raw,
             cancel_recording,
             retry_dictation,
             discard_failed_dictation,
@@ -1193,6 +1293,7 @@ pub fn run() {
             reset_stats,
             get_hotkey_presets,
             set_app_language,
+            set_quiet_voice,
             show_tray_popup,
             hide_tray_popup,
             toggle_tray_popup_cmd,

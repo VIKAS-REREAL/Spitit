@@ -276,38 +276,6 @@
 }
 
 /* ── Error ────────────────────────────────────────────────────── */
-.pill-error-actions { gap: 4px; min-width: 0; }
-
-.pill-error-actions button {
-  border: 0;
-  font: inherit;
-  padding: 0;
-  background: transparent;
-  cursor: pointer;
-}
-
-.pill-error-actions button:disabled { cursor: default; }
-
-.pill-error-actions .pill-error-label {
-  font-size: 10.5px;
-  color: #ff8580;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-
-.pill-error-actions .pill-retry {
-  padding: 2px 4px;
-  border-radius: 4px;
-  font-size: 10px;
-  color: #ffd505;
-  background: #ffd50520;
-}
-
-.pill-error-actions .pill-retry:disabled { color: #ddd3a6; }
-.pill-error-actions .pill-dismiss { padding: 0 2px; color: #ccc; font-size: 13px; }
-
 /* ── Cancelled ────────────────────────────────────────────────── */
 .pill-cancelled-label {
   font-size: 11px;
@@ -329,4 +297,74 @@
   height: 2.5px;
   border-radius: 50%;
   background: rgba(255, 255, 255, 0.32);
+}
+
+/* Keep the same compact recording layout; only the cancel slot grows on hover. */
+.pill-capsule.recording { cursor: default; }
+.pill-record-content { display: flex; align-items: center; gap: 8px; }
+.pill-cancel-slot {
+  width: 0;
+  margin-left: -8px;
+  opacity: 0;
+  visibility: hidden;
+  overflow: hidden;
+  transition: width 200ms cubic-bezier(.2,.8,.2,1), margin 200ms cubic-bezier(.2,.8,.2,1), opacity 140ms ease, visibility 200ms;
+}
+.pill-capsule.recording:hover .pill-cancel-slot,
+.pill-capsule.recording:focus-within .pill-cancel-slot {
+  width: 20px;
+  margin-left: 0;
+  opacity: 1;
+  visibility: visible;
+}
+.pill-cancel-button {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: #ff8580;
+  background: #ff453a20;
+  font: 600 16px/20px system-ui, sans-serif;
+  cursor: pointer;
+}
+.pill-cancel-button:hover { background: #ff453a40; }
+
+.pill-capsule.error {
+  width: min(318px, calc(100% - 10px));
+  max-width: none;
+  height: auto;
+  max-height: calc(100% - 8px);
+  min-height: 85px;
+  padding: 11px 12px;
+  border-radius: 18px;
+  cursor: default;
+  transform-origin: center bottom;
+  animation: pill-error-expand 250ms cubic-bezier(.2,.8,.2,1) both;
+}
+@keyframes pill-error-expand {
+  from { opacity: .55; transform: scale(.38,.3); border-radius: 99px; }
+  to { opacity: 1; transform: scale(1); border-radius: 18px; }
+}
+.pill-error-panel { width: 100%; min-width: 0; color: #f6f2f2; }
+.pill-error-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.pill-error-header strong { font-size: 12px; color: #ff9b97; }
+.pill-error-panel p { margin: 3px 0 8px; font-size: 11px; line-height: 1.35; color: #ded8d8; overflow-wrap: anywhere; max-height: 44px; overflow-y: auto; }
+.pill-error-header button, .pill-error-actions button, .pill-error-actions select {
+  border: 0;
+  border-radius: 7px;
+  padding: 4px 7px;
+  background: #29292e;
+  color: #f6f2f2;
+  cursor: pointer;
+  font: 500 10px/1.4 system-ui, sans-serif;
+}
+.pill-error-header .pill-dismiss { padding: 0 5px; font-size: 15px; line-height: 18px; background: transparent; }
+.pill-error-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.pill-error-actions .pill-retry { color: #ffd505; background: #ffd50520; }
+.pill-error-actions button:disabled { cursor: default; color: #ddd3a6; }
+.pill-error-actions select { margin-left: auto; max-width: 128px; }
+@media (prefers-reduced-motion: reduce) {
+  .pill-capsule, .pill-capsule.error { animation: none; }
+  .pill-cancel-slot { transition: none; }
 }

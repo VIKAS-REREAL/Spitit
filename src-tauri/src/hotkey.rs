@@ -33,7 +33,6 @@ pub const VK_LCONTROL: u32 = 0xA2;
 pub const VK_RCONTROL: u32 = 0xA3;
 pub const VK_CONTROL: u32 = 0x11;
 pub const VK_SPACE: u32 = 0x20;
-pub const VK_ESCAPE: u32 = 0x1B;
 
 // LLKHF_INJECTED = 0x00000010
 pub const LLKHF_INJECTED_FLAG: u32 = 0x10;
@@ -106,7 +105,7 @@ pub fn get_presets_list() -> Vec<HotkeyPresetInfo> {
         HotkeyPresetInfo {
             id: 4,
             name: "Ctrl + Alt + Space".to_string(),
-            description: "Conflict-free across all applications".to_string(),
+            description: "Can overlap application and Windows shortcuts".to_string(),
             keys_label: "Ctrl + Alt + Space".to_string(),
         },
         HotkeyPresetInfo {
@@ -464,9 +463,6 @@ fn handle_raw_key_event(state: &mut HookSharedState, vk: u32, is_down: bool, is_
     if !is_down || !state.pressed_keys.insert(vk) {
         return; // Not a fresh key-down; Windows repeats while a key is held.
     }
-    if vk == VK_ESCAPE && cancel_active(state) {
-        return;
-    }
     if was_active || !matches_preset(state.preset_id, &state.pressed_keys) {
         return;
     }
@@ -520,6 +516,17 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[test]
+    fn escape_is_left_to_the_foreground_app() {
+        let (mut s, rx) = state(ActivationMode::Toggle, EngineState::Recording);
+        handle_raw_key_event(&mut s, 0x1b, true, false);
+        handle_raw_key_event(&mut s, 0x1b, false, true);
+        assert_eq!(s.engine_state, EngineState::Recording);
+        assert!(rx.try_recv().is_err());
+        assert!(cancel_active(&mut s));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Cancel));
     }
 
     #[test]

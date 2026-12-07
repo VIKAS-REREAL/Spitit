@@ -13,6 +13,7 @@ interface ForegroundApp {
 
 interface UserSettings {
   pill_edge_animation: boolean;
+  language: string;
   play_sound: boolean;
   sound_volume: number;
 }
@@ -27,6 +28,9 @@ export default function PillWindow() {
   const [wordCount, setWordCount] = useState<number>(0);
   const [countdownRemaining, setCountdownRemaining] = useState<number | null>(null);
   const [errorMessage, setErrorMessage] = useState<string>("Error");
+  const [errorDetail, setErrorDetail] = useState("");
+  const [hasRaw, setHasRaw] = useState(false);
+  const [nextPreset, setNextPreset] = useState("en");
   const [errorType, setErrorType] = useState<string>("");
   const [edgeAnimEnabled, setEdgeAnimEnabled] = useState<boolean>(true);
   const [activeApp, setActiveApp] = useState<ForegroundApp>({
@@ -49,11 +53,16 @@ export default function PillWindow() {
     return () => clearInterval(timer);
   }, [retryAt]);
 
+  useEffect(() => {
+    invoke("set_pill_layout", { expanded: state === "error", passThrough: state === "processing" }).catch(() => {});
+  }, [state]);
+
   // Load initial settings
   useEffect(() => {
     invoke<UserSettings>("get_all_settings")
       .then((s) => {
         if (s) {
+          setNextPreset(s.language);
           if (s.pill_edge_animation !== undefined) {
             setEdgeAnimEnabled(s.pill_edge_animation);
           }
@@ -105,6 +114,7 @@ export default function PillWindow() {
     const unlistenSettings = listen<UserSettings>("settings_updated", (event) => {
       const s = event.payload;
       if (s) {
+        setNextPreset(s.language);
         if (s.pill_edge_animation !== undefined) {
           setEdgeAnimEnabled(s.pill_edge_animation);
         }
@@ -133,40 +143,38 @@ export default function PillWindow() {
         setState("cancelled");
         scheduleHide(900);
       } else if (s.startsWith("error:")) {
-        const retryInfo = /^error:retry:(\d+):(.+)$/.exec(s);
+        const retryInfo = /^error:retry:(\d+):([A-Z_]+)(:raw)?$/.exec(s);
         const raw = retryInfo ? retryInfo[2] : s.slice(6).trim();
+        const code = raw.split(":", 1)[0];
+        const details = raw.includes(":") ? raw.slice(raw.indexOf(":") + 1).trim() : "";
+        const messages: Record<string, [string, string, string?]> = {
+          ERR_MIC_PRIVACY: ["Microphone blocked", "Allow desktop apps to use the microphone in Windows Settings.", "privacy"],
+          ERR_PERMISSION_DENIED: ["Microphone unavailable", "Windows could not open this microphone. Check access and try again.", "privacy"],
+          ERR_NO_DEVICE: ["No microphone found", "Connect a microphone or select an available input.", "sound_settings"],
+          ERR_DEVICE_BUSY: ["Microphone in use", "Close the app holding this microphone or choose a different input.", "sound_settings"],
+          ERR_NO_SPEECH: ["No speech heard", "Try again closer to the mic or turn on Quiet Voice in the tray."],
+          ERR_NO_API_KEY: ["No Groq key", "Add a Groq API key in Settings, then retry this clip.", "api_key"],
+          ERR_INVALID_KEY: ["Groq key rejected", "Check your API key in Settings, then retry.", "api_key"],
+          ERR_RATE_LIMIT: ["Groq rate limited", "Groq paused transcription requests. Retry the saved recording after the countdown."],
+          ERR_TEXT_RATE_LIMIT: ["Groq text limit reached", "The speech was transcribed, but Groq paused text processing. Retry without resending audio."],
+          ERR_TIMEOUT: ["Request timed out", "Groq did not respond in time. Retry when your connection is stable."],
+          ERR_NETWORK: ["Network error", "Spitit could not reach Groq. Check your network, then retry."],
+          ERR_ROMANIZE: ["Hinglish conversion failed", "Retry to write the saved transcript in Roman letters without uploading audio again."],
+          ERR_TRANSLATE: ["English translation failed", "Retry to translate the saved transcript without uploading audio again."],
+          ERR_FORMAT: ["Formatting failed", "Copy the raw transcript now, or retry formatting without uploading audio again."],
+          ERR_ELEVATED: ["Copied to clipboard", "The destination runs as administrator. Press Ctrl+V there to paste."],
+          ERR_PASTE_COPIED: ["Copied to clipboard", "Spitit couldn't safely auto-paste. Press Ctrl+V where you want the text."],
+        };
+        const [title, message, action] = messages[code] ?? [retryInfo ? "Groq request failed" : "Dictation error", details || raw];
         setState("error");
-        setErrorType("");
-        if (raw.startsWith("ERR_MIC_PRIVACY") || raw.startsWith("ERR_PERMISSION_DENIED")) {
-          setErrorMessage("Mic blocked (Fix)");
-          setErrorType("privacy");
-        } else if (raw.startsWith("ERR_NO_DEVICE") || raw.startsWith("ERR_DEVICE_BUSY")) {
-          setErrorMessage(raw.startsWith("ERR_NO_DEVICE") ? "No mic found" : "Mic in use");
-          setErrorType("sound_settings");
-        } else if (raw.startsWith("ERR_NO_SPEECH")) {
-          setErrorMessage("No speech heard");
-        } else if (raw.startsWith("ERR_NO_API_KEY") || raw.startsWith("ERR_INVALID_KEY")) {
-          setErrorMessage(raw.startsWith("ERR_NO_API_KEY") ? "No Groq key" : "Invalid key");
-          setErrorType("api_key");
-        } else if (raw === "ERR_RATE_LIMIT" || raw === "ERR_ROMAN_RATE_LIMIT") {
-          setErrorMessage("Rate limited");
-        } else if (raw === "ERR_TIMEOUT") {
-          setErrorMessage("Timed out");
-        } else if (raw === "ERR_NETWORK") {
-          setErrorMessage("Network error");
-        } else if (raw === "ERR_ROMANIZE") {
-          setErrorMessage("Hinglish failed");
-        } else if (raw.startsWith("ERR_ELEVATED") || raw.startsWith("ERR_PASTE_COPIED")) {
-          setErrorMessage("Copied · Ctrl+V");
-        } else {
-          setErrorMessage(retryInfo ? "Groq error" : "Dictation error");
-        }
+        setErrorMessage(title);
+        setErrorDetail(message);
+        setErrorType(action ?? "");
+        setHasRaw(Boolean(retryInfo?.[3]));
         if (retryInfo) {
           const received = Date.now();
           setNow(received);
           setRetryAt(received + Number(retryInfo[1]) * 1000);
-        } else {
-          scheduleHide(3400);
         }
       }
     });
@@ -187,14 +195,6 @@ export default function PillWindow() {
       }
     });
 
-    // 7. Esc key cancel
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        invoke("cancel_recording").catch(() => {});
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-
     return () => {
       clearTimeout(hideTimer.current);
       unlistenLevel.then((f) => f());
@@ -205,7 +205,6 @@ export default function PillWindow() {
       unlistenState.then((f) => f());
       unlistenMeta.then((f) => f());
       unlistenApp.then((f) => f());
-      window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("contextmenu", preventContext);
     };
   }, []);
@@ -218,11 +217,6 @@ export default function PillWindow() {
       await invoke("save_pill_position", { x: pos.x, y: pos.y });
     } catch {}
   };
-
-  useEffect(() => {
-    window.addEventListener("mouseup", handleMouseUp);
-    return () => window.removeEventListener("mouseup", handleMouseUp);
-  }, []);
 
   // Section 2.2: Controlled mouse drag — native and Tauri window drag
   const handleMouseDown = async (e: React.MouseEvent) => {
@@ -274,6 +268,13 @@ export default function PillWindow() {
         copiedOnly={copiedOnly}
         wordCount={wordCount}
         errorMessage={errorMessage}
+        errorDetail={errorDetail}
+        nextPreset={nextPreset}
+        onPreset={(language) => invoke("set_app_language", { language }).catch(() => {})}
+        onCancel={() => invoke("cancel_recording").catch(() => {})}
+        onCopyRaw={hasRaw ? () => {
+          invoke("copy_failed_raw").then(() => setErrorDetail("Raw text copied. You can still retry formatting.")).catch(() => {});
+        } : undefined}
         countdownRemaining={countdownRemaining}
         appName={activeApp.name}
         appIconUrl={activeApp.icon_data_url}
@@ -283,7 +284,9 @@ export default function PillWindow() {
         retrySeconds={retryAt === null ? null : Math.max(0, Math.ceil((retryAt - now) / 1000))}
         onRetry={() => invoke("retry_dictation").catch(() => {})}
         onDismiss={() => {
-          invoke("discard_failed_dictation").then(() => invoke("hide_pill_window")).catch(() => {});
+          setRetryAt(null);
+          (retryAt === null ? Promise.resolve() : invoke("discard_failed_dictation"))
+            .then(() => invoke("hide_pill_window")).then(() => setState("silent")).catch(() => {});
         }}
       />
     </div>

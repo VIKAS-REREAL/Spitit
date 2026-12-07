@@ -25,6 +25,8 @@ pub struct UserSettings {
     pub minimum_hold_time_ms: u32,
     pub silence_threshold: f32,
     pub microphone_device: String,
+    #[serde(default)]
+    pub quiet_voice: bool,
     pub save_history: bool,
     pub keep_stats: bool,
     pub onboarding_completed: bool,
@@ -64,7 +66,8 @@ impl Default for UserSettings {
             pill_edge_animation: true,
             minimum_hold_time_ms: 250,
             silence_threshold: 0.0015,
-            microphone_device: "System default".to_string(),
+            microphone_device: crate::recorder::BUILT_IN_PREFERRED.to_string(),
+            quiet_voice: false,
             save_history: true,
             keep_stats: true,
             onboarding_completed: true,
@@ -95,6 +98,11 @@ pub fn load_settings() -> UserSettings {
                         s if s.contains("ctrl") && s.contains("shift") => 2,
                         _ => 1,
                     };
+                }
+                if !data.contains("\"quiet_voice\"")
+                    && settings.microphone_device == "System default"
+                {
+                    settings.microphone_device = crate::recorder::BUILT_IN_PREFERRED.into();
                 }
                 if settings.hotkey_preset > 5 {
                     settings.hotkey_preset = 1;

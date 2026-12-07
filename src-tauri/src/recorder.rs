@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+pub const BUILT_IN_PREFERRED: &str = "Built-in mic (preferred)";
 pub const TARGET_SAMPLE_RATE: u32 = 16000;
 pub const MIN_DURATION_SECS: f32 = 0.25;
 pub const MAX_DURATION_SECS: f32 = 90.0;
@@ -32,7 +33,8 @@ pub struct AudioDeviceInfo {
 
 enum AudioCommand {
     Start {
-        device_name: Option<String>,
+        device_name: String,
+        quiet_voice: bool,
         reply: Sender<Result<(), String>>,
     },
     Stop {
@@ -94,11 +96,12 @@ impl AudioRecorder {
         *self.last_duration_secs.lock().unwrap()
     }
 
-    pub fn start(&self, device_name: Option<String>) -> Result<(), String> {
+    pub fn start(&self, device_name: String, quiet_voice: bool) -> Result<(), String> {
         let (tx, rx) = channel();
         self.cmd_tx
             .send(AudioCommand::Start {
                 device_name,
+                quiet_voice,
                 reply: tx,
             })
             .map_err(|e| format!("Audio thread communication error: {e}"))?;
@@ -311,13 +314,18 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
     let mut stream_sample_rate = TARGET_SAMPLE_RATE;
     let mut start_instant: Option<Instant> = None;
     let mut last_countdown_secs = 0u32;
+    let mut quiet_mode = false;
 
     let sample_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     loop {
         // Non-blocking poll for commands with a short timeout to handle live RMS level updates & 90s auto-stop
         match cmd_rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(AudioCommand::Start { device_name, reply }) => {
+            Ok(AudioCommand::Start {
+                device_name,
+                quiet_voice,
+                reply,
+            }) => {
                 if is_rec_flag.load(Ordering::SeqCst) {
                     let _ = reply.send(Ok(()));
                     continue;
@@ -326,23 +334,24 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
                 last_countdown_secs = 0;
                 let host = cpal::default_host();
 
-                // Select device or fall back to default
-                let device = match device_name {
-                    Some(name) if !name.is_empty() && name != "System default" => {
-                        let mut found = None;
-                        if let Ok(devices) = host.input_devices() {
-                            for d in devices {
-                                if let Ok(n) = d.name() {
-                                    if n == name {
-                                        found = Some(d);
-                                        break;
-                                    }
+                quiet_mode = quiet_voice;
+                let device = if device_name == "System default" || device_name.is_empty() {
+                    host.default_input_device()
+                } else {
+                    let preferred = host.input_devices().ok().and_then(|devices| {
+                        devices
+                            .filter_map(|d| d.name().ok().map(|name| (d, name)))
+                            .filter_map(|(d, name)| {
+                                if device_name == BUILT_IN_PREFERRED {
+                                    built_in_score(&name).map(|score| (score, d))
+                                } else {
+                                    (name == device_name).then_some((0, d))
                                 }
-                            }
-                        }
-                        found.or_else(|| host.default_input_device())
-                    }
-                    _ => host.default_input_device(),
+                            })
+                            .max_by_key(|(score, _)| *score)
+                            .map(|(_, d)| d)
+                    });
+                    preferred.or_else(|| host.default_input_device())
                 };
 
                 let device = match device {
@@ -466,23 +475,21 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
                     continue;
                 }
 
-                // Check silence threshold on raw samples
-                if is_silent(&raw_samples, DEFAULT_SILENCE_THRESHOLD) {
-                    let _ = reply.send(Err("ERR_NO_SPEECH: We couldn't hear you. Audio was silent or below volume threshold.".into()));
+                if !quiet_mode && is_silent(&raw_samples, DEFAULT_SILENCE_THRESHOLD) {
+                    let _ = reply.send(Err("ERR_NO_SPEECH: The microphone signal was silent or below the capture threshold.".into()));
                     continue;
                 }
-
-                // Resample to 16kHz mono
                 let resampled = resample_to_16k(&raw_samples, stream_sample_rate);
-
-                // Trim leading & trailing silences before cloud upload
-                let threshold = trim_threshold(&resampled);
-                let trimmed = trim_silence(&resampled, TARGET_SAMPLE_RATE, threshold);
-
-                let audio_samples = if !trimmed.is_empty() {
-                    trimmed
+                let audio_samples = if quiet_mode {
+                    prepare_quiet_audio(&resampled)
                 } else {
-                    resampled
+                    let trimmed =
+                        trim_silence(&resampled, TARGET_SAMPLE_RATE, trim_threshold(&resampled));
+                    if trimmed.is_empty() {
+                        resampled
+                    } else {
+                        trimmed
+                    }
                 };
 
                 if audio_samples.is_empty() {
@@ -535,7 +542,7 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
                         let (level, bands) = {
                             let buf = audio_buffer.lock().unwrap();
                             let window = (stream_sample_rate as usize / 33).min(buf.len());
-                            voice_levels(&buf[buf.len() - window..], stream_sample_rate)
+                            voice_levels(&buf[buf.len() - window..], stream_sample_rate, quiet_mode)
                         };
                         on_mic_level(level, bands);
                     }
@@ -551,7 +558,7 @@ fn run_audio_worker<FLevel, FCountdown, FAutoStop>(
 
 /// Real band energies, from bass (left) to consonants/highs (right).
 /// The lightweight crossover is for visualization, not speech classification.
-fn voice_levels(samples: &[i16], rate: u32) -> (f32, [f32; 5]) {
+fn voice_levels(samples: &[i16], rate: u32, quiet_voice: bool) -> (f32, [f32; 5]) {
     if samples.len() < 64 {
         return (0.0, [0.0; 5]);
     }
@@ -580,9 +587,74 @@ fn voice_levels(samples: &[i16], rate: u32) -> (f32, [f32; 5]) {
     }
     let rms = (sum / samples.len() as f32).sqrt();
     let db = 20.0 * rms.max(1e-6).log10();
-    let level = ((db + 58.0) / 46.0).clamp(0.0, 1.0);
+    // Soft knee gives faint but real input more movement without inventing motion.
+    let floor = if quiet_voice { -68.0 } else { -59.0 };
+    let level = ((db - floor) / (-12.0 - floor)).clamp(0.0, 1.0).powf(0.8);
     let bands = energy.map(|e| level * (1.7 * (e / sum.max(1e-12)).sqrt()).min(1.0));
     (level, bands)
+}
+
+// WASAPI endpoint names don't universally identify hardware as internal. Prefer
+// explicit internal/array names, exclude recognizable external/virtual inputs,
+// and otherwise follow the system default. An explicit user choice wins.
+fn built_in_score(name: &str) -> Option<u8> {
+    let n = name.to_lowercase();
+    if [
+        "usb",
+        "bluetooth",
+        "headset",
+        "webcam",
+        "virtual",
+        "stereo mix",
+        "hands-free",
+        "external",
+    ]
+    .iter()
+    .any(|s| n.contains(*s))
+    {
+        return None;
+    }
+    if ["built-in", "internal mic", "integrated mic"]
+        .iter()
+        .any(|s| n.contains(*s))
+    {
+        Some(2)
+    } else if ["microphone array", "mic array", "digital microphone array"]
+        .iter()
+        .any(|s| n.contains(*s))
+    {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn prepare_quiet_audio(samples: &[i16]) -> Vec<i16> {
+    // Don't reject a quiet phrase just because the rest of the clip is a pause.
+    // Require two energetic 20ms windows; non-speech is also checked by Whisper.
+    let active = samples
+        .chunks(TARGET_SAMPLE_RATE as usize / 50)
+        .map(rms)
+        .filter(|&level| level >= 0.00012);
+    let (count, peak_window) =
+        active.fold((0, 0.0_f32), |(n, peak), level| (n + 1, peak.max(level)));
+    if count < 2 {
+        return Vec::new();
+    }
+    // Preserve the original edges (and all pauses). One bounded gain per clip
+    // prevents pumping and won't pretend to separate speech from steady noise.
+    let peak = samples
+        .iter()
+        .map(|&s| (s as f32).abs())
+        .fold(0.0_f32, f32::max);
+    let gain = (0.035 / peak_window)
+        .min(4.0)
+        .min(30000.0 / peak.max(1.0))
+        .max(1.0);
+    samples
+        .iter()
+        .map(|&s| (s as f32 * gain).round() as i16)
+        .collect()
 }
 
 fn trim_threshold(samples: &[i16]) -> f32 {
@@ -677,16 +749,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quiet_voice_keeps_soft_words_and_edges_without_pumping_silence() {
+        let mut clip = vec![0; 32_000];
+        clip[0..960].fill(6);
+        clip[31_040..].fill(-8);
+        assert!(is_silent(&clip, DEFAULT_SILENCE_THRESHOLD));
+        let enhanced = prepare_quiet_audio(&clip);
+        assert_eq!(enhanced.len(), clip.len());
+        assert!(enhanced[0] > 6 && enhanced[31_999] < -8);
+        assert_eq!(enhanced[2000], 0);
+        assert!(prepare_quiet_audio(&[0; 3200]).is_empty());
+        assert_eq!(built_in_score("Microphone Array (Realtek Audio)"), Some(1));
+        assert_eq!(built_in_score("Microphone Array (USB Webcam)"), None);
+    }
+
+    #[test]
     fn meter_is_flat_in_silence_and_tracks_bass_and_loudness() {
         let tone = |hz: f32, amp: f32| -> Vec<i16> {
             (0..1440)
                 .map(|i| (amp * (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin()) as i16)
                 .collect()
         };
-        assert_eq!(voice_levels(&[0; 1440], 48000), (0.0, [0.0; 5]));
-        let (baseline, bass) = voice_levels(&tone(130.0, 1000.0), 48000);
-        let (louder, _) = voice_levels(&tone(130.0, 4000.0), 48000);
-        let (_, highs) = voice_levels(&tone(3400.0, 1000.0), 48000);
+        assert_eq!(voice_levels(&[0; 1440], 48000, false), (0.0, [0.0; 5]));
+        let (baseline, bass) = voice_levels(&tone(130.0, 1000.0), 48000, false);
+        let (louder, _) = voice_levels(&tone(130.0, 4000.0), 48000, false);
+        let (_, highs) = voice_levels(&tone(3400.0, 1000.0), 48000, false);
         assert!(louder > baseline);
         assert!(bass[0] > bass[4] && highs[4] > highs[0]);
     }

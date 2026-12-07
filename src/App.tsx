@@ -1,3 +1,4 @@
+import { DICTATION_PRESETS, presetName } from "./dictationPresets";
 import React, { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -63,6 +64,7 @@ interface UserSettings {
   minimum_hold_time_ms: number;
   silence_threshold: number;
   microphone_device: string;
+  quiet_voice: boolean;
   save_history: boolean;
   keep_stats: boolean;
   onboarding_completed: boolean;
@@ -79,37 +81,37 @@ export const HOTKEY_PRESETS: HotkeyPreset[] = [
   {
     id: 0,
     name: "Alt + Space",
-    description: "SuperWhisper style — ergonomic & fast",
+    description: "High Hold conflict: Windows may open the window menu; Tab can switch apps.",
     keysLabel: "Left Alt + Space",
   },
   {
     id: 1,
     name: "Alt + Left Shift",
-    description: "Spitit classic — original shortcut",
+    description: "High Hold conflict: adding Tab can switch apps backward; layout shortcuts may also fire.",
     keysLabel: "Left Alt + Left Shift",
   },
   {
     id: 2,
     name: "Ctrl + Shift",
-    description: "Familiar modifier chord, easy muscle memory",
+    description: "High Hold conflict: modifies scrolling, selection, tabs and some keyboard layouts.",
     keysLabel: "Left Ctrl + Left Shift",
   },
   {
     id: 3,
     name: "Right Alt",
-    description: "Single-key toggle — one finger tap, zero chords",
+    description: "Layout dependent: Right Alt may be AltGr for typing symbols. Avoid it on those layouts.",
     keysLabel: "Right Alt only",
   },
   {
     id: 4,
     name: "Ctrl + Alt + Space",
-    description: "Zero conflicts across any Windows application",
+    description: "High Hold conflict: leaves two modifiers held; can overlap app or accessibility shortcuts.",
     keysLabel: "Ctrl + Alt + Space",
   },
   {
     id: 5,
     name: "Left Ctrl + Space",
-    description: "Wispr Flow style — fast and responsive",
+    description: "Medium Hold conflict: Ctrl can change scrolling or tabs; some editors and IMEs use Ctrl+Space.",
     keysLabel: "Left Ctrl + Space",
   },
 ];
@@ -129,7 +131,8 @@ const DEFAULT_SETTINGS: UserSettings = {
   pill_edge_animation: true,
   minimum_hold_time_ms: 250,
   silence_threshold: 0.0015,
-  microphone_device: "System default",
+  microphone_device: "Built-in mic (preferred)",
+  quiet_voice: false,
   save_history: true,
   keep_stats: true,
   onboarding_completed: true,
@@ -221,10 +224,8 @@ export default function App() {
       }
     });
 
-    const unlistenLang = listen<string>("language_changed", (event) => {
-      if (event.payload) {
-        setSettings((prev) => ({ ...prev, language: event.payload }));
-      }
+    const unlistenSettings = listen<UserSettings>("settings_updated", ({ payload }) => {
+      setSettings(payload);
     });
 
     const unlistenTab = listen<NavTab>("navigate_tab", (event) => {
@@ -237,7 +238,7 @@ export default function App() {
       clearTimeout(splashTimer);
       unlistenLevel.then((f) => f());
       unlistenMeta.then((f) => f());
-      unlistenLang.then((f) => f());
+      unlistenSettings.then((f) => f());
       unlistenTab.then((f) => f());
     };
   }, []);
@@ -604,7 +605,7 @@ export default function App() {
                   ) : (
                     <>
                       <span className="win-hero-badge gold">
-                        {settings.language === "hinglish" ? "Hinglish (AI)" : "English (Fast)"}
+                        {presetName(settings.language)}
                       </span>
                       <span className="win-hero-badge">
                         {settings.mode === "hold" ? "Hold Mode" : "Toggle Mode"}
@@ -832,7 +833,7 @@ export default function App() {
                   <div>
                     <h3 className="win-card-title">Hotkey Preset</h3>
                     <p className="win-card-desc">
-                      Select one of 6 curated, conflict-free shortcuts tested across Windows. The selected preset works in both Hold and Toggle mode.
+                      Every shortcut has trade-offs. If you type, scroll or switch windows while speaking, prefer Toggle and release the keys after starting.
                     </p>
                   </div>
 
@@ -1027,21 +1028,12 @@ export default function App() {
             <div className="win-pane">
               <div className="win-pane-header">
                 <h2>Language & AI Normalization</h2>
-                <p>Choose transcription mode and optional Hinglish AI romanization.</p>
+                <p>Choose the text preset for your next dictation.</p>
               </div>
 
               <div className="win-card">
                 <div className="win-radio-grid">
-                  {[
-                    { id: "en", name: "English (Default & Fast)", desc: "Direct Whisper v3 Turbo transcription with sub-second speed. Recommended." },
-                    { id: "hinglish", name: "Hinglish (AI Enhanced)", desc: "Hindi in English letters, with English words kept in English. No translation." },
-                    { id: "auto", name: "Auto Detect", desc: "Whisper automatically identifies language." },
-                    { id: "hi", name: "Hindi (Devanagari)", desc: "Transcribes Hindi audio into native Devanagari script (हिन्दी)." },
-                    { id: "mixed_hi_en", name: "Mixed Hindi + English", desc: "Hindi in Devanagari, English words in Latin script." },
-                    { id: "es", name: "Spanish", desc: "Native Spanish speech recognition." },
-                    { id: "fr", name: "French", desc: "Native French speech recognition." },
-                    { id: "de", name: "German", desc: "Native German speech recognition." },
-                  ].map((l) => (
+                  {DICTATION_PRESETS.map((l) => (
                     <div
                       key={l.id}
                       className={`win-radio-card ${settings.language === l.id ? "selected" : ""}`}
@@ -1393,7 +1385,7 @@ export default function App() {
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <div>
                       <h3 className="win-card-title">Microphone Device</h3>
-                      <p className="win-card-desc">Select capture device or system default.</p>
+                      <p className="win-card-desc">Prefer the built-in mic, follow Windows, or select another input. Quiet Voice is in the tray.</p>
                     </div>
                     <button
                       className="win-btn-secondary small"
@@ -1409,6 +1401,7 @@ export default function App() {
                     onChange={(e) => updateSetting("microphone_device", e.target.value)}
                     style={{ marginTop: 8 }}
                   >
+                    <option value="Built-in mic (preferred)">Built-in mic (preferred)</option>
                     <option value="System default">System default</option>
                     {micList.map((m) => (
                       <option key={m.name} value={m.name}>

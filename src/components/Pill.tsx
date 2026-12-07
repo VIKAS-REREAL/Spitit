@@ -9,6 +9,11 @@ interface PillProps {
   wordCount?: number;
   copiedOnly?: boolean;
   errorMessage?: string;
+  errorDetail?: string;
+  nextPreset?: string;
+  onPreset?: (preset: string) => void;
+  onCopyRaw?: () => void;
+  onCancel?: () => void;
   countdownRemaining?: number | null; // e.g. 10..1 seconds in last 10s
   appName?: string;
   appIconUrl?: string | null;
@@ -25,7 +30,12 @@ export const Pill: React.FC<PillProps> = ({
   micBands = [],
   wordCount = 0,
   copiedOnly = false,
-  errorMessage = "Cancelled",
+  errorMessage = "Dictation error",
+  errorDetail,
+  nextPreset,
+  onPreset,
+  onCopyRaw,
+  onCancel,
   countdownRemaining = null,
   appName = "Active App",
   appIconUrl,
@@ -84,9 +94,9 @@ export const Pill: React.FC<PillProps> = ({
     >
       <div
         className={`pill-capsule ${state} ${beamClass}`}
-        data-tauri-drag-region="true"
+        data-tauri-drag-region={state === "done" ? "true" : undefined}
         onMouseDown={(e) => {
-          if (!(e.target as Element).closest("button")) onMouseDownDrag?.(e);
+          if (state === "done" && !(e.target as Element).closest("button")) onMouseDownDrag?.(e);
         }}
       >
         {/* Rotating Light Beam Container (Section 4.1) */}
@@ -99,7 +109,7 @@ export const Pill: React.FC<PillProps> = ({
 
         {/* State 1: Active Recording (DISPLAY ONLY: App Icon | Reactive Waves | Live Timer) */}
         {state === "recording" && (
-          <>
+          <div className="pill-record-content">
             {renderAppIcon()}
 
             <div className="pill-wave-wrap">
@@ -113,7 +123,11 @@ export const Pill: React.FC<PillProps> = ({
             <span className={`pill-timer ${countdownRemaining !== null ? "countdown" : ""}`}>
               {countdownRemaining !== null ? `${countdownRemaining}s` : formatTimer(durationSec)}
             </span>
-          </>
+            <div className="pill-cancel-slot">
+              <button type="button" className="pill-cancel-button" onClick={onCancel}
+                title="Cancel without sending audio" aria-label="Cancel recording">×</button>
+            </div>
+          </div>
         )}
 
         {/* State 2: Silent listening */}
@@ -162,23 +176,29 @@ export const Pill: React.FC<PillProps> = ({
 
         {/* State 5: Specific Honest Error */}
         {state === "error" && (
-          <div className="pill-center-status pill-error-actions">
-            <button type="button" className="pill-error-label" title={errorMessage}
-              onClick={onClickError} disabled={!onClickError}>
-              {errorMessage}
-            </button>
-            {retrySeconds !== null && (
-              <>
-                <button type="button" className="pill-retry" onClick={onRetry}
-                  title={retrySeconds ? "Wait before resending this clip" : "Retry the saved clip and copy the result"}
-                  aria-label={retrySeconds ? `Retry in ${retrySeconds} seconds` : "Retry saved clip"}
-                  disabled={retrySeconds > 0}>
-                  {retrySeconds > 0 ? formatTimer(retrySeconds) : "Retry"}
+          <div className="pill-error-panel" role="alert">
+            <div className="pill-error-header">
+              <strong>{errorMessage}</strong>
+              <button type="button" className="pill-dismiss" onClick={onDismiss}
+                title="Close and discard any saved clip" aria-label="Dismiss error">×</button>
+            </div>
+            <p>{errorDetail}</p>
+            <div className="pill-error-actions">
+              {retrySeconds !== null && (
+                <button type="button" className="pill-retry" onClick={onRetry} disabled={retrySeconds > 0}>
+                  {retrySeconds > 0 ? `Retry in ${formatTimer(retrySeconds)}` : "Retry"}
                 </button>
-                <button type="button" className="pill-dismiss" onClick={onDismiss}
-                  title="Discard saved clip" aria-label="Discard saved clip">×</button>
-              </>
-            )}
+              )}
+              {onCopyRaw && <button type="button" onClick={onCopyRaw}>Copy raw</button>}
+              {onClickError && <button type="button" onClick={onClickError}>Open settings</button>}
+              {onPreset && <select aria-label="Preset for next recording" value={nextPreset ?? ""}
+                onChange={(e) => onPreset(e.target.value)}>
+                {!['en', 'en_formatted', 'hinglish'].includes(nextPreset ?? '') && <option value={nextPreset ?? ""}>Current preset</option>}
+                <option value="en">English · Raw</option>
+                <option value="en_formatted">English · Formatted</option>
+                <option value="hinglish">Hinglish</option>
+              </select>}
+            </div>
           </div>
         )}
 
