@@ -133,8 +133,8 @@ const DEFAULT_SETTINGS: UserSettings = {
   silence_threshold: 0.0015,
   microphone_device: "Built-in mic (preferred)",
   quiet_voice: false,
-  save_history: true,
-  keep_stats: true,
+  save_history: false,
+  keep_stats: false,
   onboarding_completed: true,
 };
 
@@ -619,7 +619,7 @@ export default function App() {
                   <div className={`win-hero-dot ${!hasKey ? "warning" : ""}`} />
                   <div>
                     <div className="win-hero-title">
-                      {hasKey ? "Voice Engine Ready" : "Setup Required: Groq API Key Needed"}
+                      {hasKey ? "Groq Key Saved" : "Setup Required: Groq API Key Needed"}
                     </div>
                     <div className="win-hero-sub">
                       {hasKey ? (
@@ -982,7 +982,7 @@ export default function App() {
             <div className="win-pane">
               <div className="win-pane-header">
                 <h2>Groq API Key</h2>
-                <p>Stored securely only in Windows Credential Manager. Zero plain-text files on disk.</p>
+                <p>The saved key is protected by Windows encryption for your account.</p>
               </div>
 
               <div className="win-card">

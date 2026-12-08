@@ -50,14 +50,12 @@ struct CacheEntry {
 
 pub struct AppTracker {
     cache: Arc<Mutex<HashMap<String, CacheEntry>>>,
-    last_valid_app: Arc<Mutex<Option<AppInfo>>>,
 }
 
 impl AppTracker {
     pub fn new() -> Self {
         Self {
             cache: Arc::new(Mutex::new(HashMap::new())),
-            last_valid_app: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -66,17 +64,6 @@ impl AppTracker {
         // Never use the last foreground window as an auto-paste destination.
         if hwnd.0.is_null() { return fallback_app_info(); }
         self.resolve_app_for_hwnd_checked(hwnd).unwrap_or_else(fallback_app_info)
-    }
-
-    #[allow(dead_code)]
-    pub fn resolve_app_for_hwnd(&self, hwnd: HWND) -> AppInfo {
-        self.resolve_app_for_hwnd_checked(hwnd).unwrap_or_else(|| {
-            self.last_valid_app
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(fallback_app_info)
-        })
     }
 
     pub fn resolve_app_for_hwnd_checked(&self, hwnd: HWND) -> Option<AppInfo> {
@@ -228,7 +215,6 @@ impl AppTracker {
                 pid: window_pid,
             };
 
-            *self.last_valid_app.lock().unwrap() = Some(app_info.clone());
             Some(app_info)
         }
     }
@@ -240,17 +226,6 @@ fn fallback_app_info() -> AppInfo {
         exe_path: "".to_string(),
         icon_data_url: None,
         hwnd: 0,
-        pid: 0,
-    }
-}
-
-#[allow(dead_code)]
-fn fallback_app_info_with_hwnd(hwnd: isize) -> AppInfo {
-    AppInfo {
-        name: "Active App".to_string(),
-        exe_path: "".to_string(),
-        icon_data_url: None,
-        hwnd,
         pid: 0,
     }
 }

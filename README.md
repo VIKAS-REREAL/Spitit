@@ -215,3 +215,7 @@ Contributions are warmly welcomed! Please read:
 - Uses **Groq Cloud API** for LPU inference.
 - Built on the **Tauri** desktop framework.
 - *Spitit is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Groq Inc., OpenAI, or Microsoft Corporation.*
+
+## Microsoft Store readiness
+
+See the [Windows and Microsoft Store audit](docs/windows-store-audit.md) for the current fixes, clean-machine test matrix, and submission gates. CI Store candidates are unsigned and are not public installers.

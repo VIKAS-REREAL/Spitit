@@ -18,7 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
+    GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
 };
 
 /// Paste the transcribed text into the target window, respecting settings.
@@ -54,22 +54,8 @@ pub fn paste_text(text: &str, target_hwnd_val: isize, target_pid: u32, auto_past
     if is_window_elevated(target_hwnd) && !is_current_process_elevated() {
         return Err("ERR_ELEVATED: The transcript was copied; administrator windows can’t receive auto-paste.".into());
     }
-    {
-        let current_fg = unsafe { GetForegroundWindow() };
-        if current_fg != target_hwnd {
-            unsafe {
-                show_window_activate(target_hwnd);
-                let _ = BringWindowToTop(target_hwnd);
-                let _ = SetForegroundWindow(target_hwnd);
-            }
-            sleep(Duration::from_millis(40));
-        }
-
-    }
-
-    // Don't send Ctrl+V into whatever happens to be active if the target closed,
-    // Windows refused focus, or the user switched windows while we were waiting.
-    sleep(Duration::from_millis(50));
+    // Never raise the original window: focus can change intentionally while
+    // speech is being processed. Leave the result on the clipboard instead.
     if unsafe { GetForegroundWindow() } != target_hwnd || !matches_target(target_hwnd, target_pid) {
         return Err(
             "ERR_PASTE_COPIED: Target window unavailable. Transcript copied to clipboard.".into(),
@@ -80,11 +66,6 @@ pub fn paste_text(text: &str, target_hwnd_val: isize, target_pid: u32, auto_past
     send_ctrl_v()?;
 
     Ok(())
-}
-
-unsafe fn show_window_activate(hwnd: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
-    let _ = ShowWindow(hwnd, SW_SHOW);
 }
 
 /// Waits for physical modifier keys (Alt, Shift, Ctrl, Win) to be released by the user.
