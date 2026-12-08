@@ -982,14 +982,15 @@ export default function App() {
             <div className="win-pane">
               <div className="win-pane-header">
                 <h2>Groq API Key</h2>
-                <p>The saved key is protected by Windows encryption for your account.</p>
+                <p>Spitit sends submitted recordings directly to Groq for transcription. Some presets also send the transcript to Groq for language conversion or formatting.</p>
               </div>
 
               <div className="win-card">
                 <div className="win-form-group">
-                  <label className="win-label">Groq Cloud API Key</label>
+                  <label className="win-label" htmlFor="groq-api-key">Groq Cloud API Key</label>
                   <div className="win-input-wrap">
                     <input
+                      id="groq-api-key"
                       type={showKey ? "text" : "password"}
                       className="win-input"
                       placeholder={hasKey ? "Key saved · enter a replacement" : "gsk_…"}
@@ -1011,7 +1012,7 @@ export default function App() {
                 </div>
 
                 {keyStatus && (
-                  <div className={`win-status-box ${keyStatusType}`}>
+                  <div role="status" className={`win-status-box ${keyStatusType}`}>
                     <span className="win-box-icon">
                       {keyStatusType === "success" && "✓"}
                       {keyStatusType === "error" && "✕"}
@@ -1385,7 +1386,7 @@ export default function App() {
                 <div className="win-card-row">
                   <div>
                     <h3 className="win-card-title">Auto-Paste into Active App</h3>
-                    <p className="win-card-desc">Simulate Ctrl+V immediately after transcription finishes.</p>
+                    <p className="win-card-desc">Paste into the original window if it is still active. Otherwise, copy the text for manual paste.</p>
                   </div>
                   <label className="win-switch">
                     <input
