@@ -54,7 +54,7 @@ If Groq times out or rate-limits a submission, the pill lets you **Retry** the l
   - Encoded directly into an in-memory WAV container with `hound`. **Zero temporary audio files on disk.**
   - Real-time RMS silence trimming and 90-second safety cutoff with countdown alert.
 - **Secure Bring-Your-Own-Key (BYOK)**:
-  - Your Groq API key is stored strictly within **Windows Credential Manager** (`keyring`).
+  - Your Groq API key is stored using **Windows DPAPI** encryption for the current user.
   - Zero plaintext keys stored in settings files or SQLite databases.
 - **Local SQLite History & Productivity Analytics**:
   - Optional transcription history (capped at 500 records) with an instant privacy kill-switch.
@@ -72,7 +72,7 @@ Many dictation tools claim to be "100% private" or "offline" while quietly trans
 | Data Flow | Destination | Details |
 |---|---|---|
 | **Audio Voice Clips** | **Direct to Groq Cloud** | Audio is streamed over encrypted HTTPS directly to `api.groq.com` using your personal Groq API key. Subject to [Groq Privacy Policy](https://groq.com/privacy-policy/). |
-| **API Key Credentials** | **Local Machine** | Encrypted and stored in native Windows Credential Manager under the `Spitit` target. |
+| **API Key Credentials** | **Local Machine** | Encrypted in app data with current-user Windows DPAPI. |
 | **Dictation History** | **Local Machine** | Stored in `%APPDATA%\com.rereal.spitit\spitit.db`. Can be disabled or cleared at any time. |
 | **Foreground App Detection** | **Local Machine** | Queries active window title and process icon to show in status pill and local statistics. Does **not** read window contents. |
 | **Spitit / REREAL Telemetry** | **None (Zero)** | **There are no Spitit backend servers, no analytics pings, no tracking pixels, and no accounts.** |
@@ -180,11 +180,11 @@ Groq provides a generous free tier for its Cloud API (thousands of audio seconds
 Not in v3.0. Transcriptions stream to Groq's high-speed cloud LPU to keep memory usage under 35 MB and avoid gigabytes of model downloads. Fully offline local transcription via ONNX / whisper.cpp is planned on our [Roadmap](./docs/ROADMAP.md).
 
 #### Why doesn't the hotkey work in administrator windows or games?
-Windows employs **UIPI (User Interface Privilege Isolation)**. A standard-privilege application cannot intercept keyboard events or inject `SendInput` keystrokes into windows running with elevated Administrator privileges. To dictate into elevated applications (e.g., Administrator PowerShell or CMD), run Spitit as Administrator.
+Windows employs **UIPI (User Interface Privilege Isolation)**. A standard-privilege application cannot intercept keyboard events or inject `SendInput` keystrokes into windows running with elevated Administrator privileges. Use the clipboard fallback and paste manually into elevated apps. Do not run the Store package with elevated permissions.
 
 #### How do I uninstall and completely wipe all data?
 1. In Spitit Settings -> History & Privacy, click **"Clear History Now"**.
-2. Open Windows Credential Manager (`control keymgr.dll`) and remove the `Spitit` entry.
+2. Open the Groq API Key tab and choose **Remove saved key**.
 3. Uninstall Spitit via Windows **Installed Apps**.
 4. Delete the local configuration directory: `%APPDATA%\com.rereal.spitit`.
 

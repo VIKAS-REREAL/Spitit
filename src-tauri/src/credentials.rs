@@ -1,13 +1,6 @@
-//! REREAL Spitit v3: Secure Storage for Groq API Key
-//! Uses Windows Credential Manager as primary storage with DPAPI-encrypted file fallback (%LOCALAPPDATA%\Spitit\api_key.enc).
-//! DPAPI ensures the key is encrypted with the current Windows user's master key.
-//! No plain-text keys are ever stored on disk.
+//! Current-user Windows DPAPI storage for the Groq key.
 
-use keyring::Entry;
 use std::path::PathBuf;
-
-const SERVICE_NAME: &str = "REREAL_Spitit";
-const USER_NAME: &str = "Groq_API_Key";
 
 #[repr(C)]
 struct DATA_BLOB {
@@ -124,121 +117,77 @@ fn legacy_plain_key_path() -> Option<PathBuf> {
     }
 }
 
-/// Purges legacy plain-text `groq.key` file after migrating key if needed.
-fn cleanup_legacy_key_file() {
-    if let Some(path) = legacy_plain_key_path() {
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                let _ = save_api_key(trimmed);
-            }
-        }
-        let _ = std::fs::remove_file(path);
+fn read_encrypted(path: &std::path::Path) -> Result<Option<String>, String> {
+    use std::io::ErrorKind;
+    match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8(dpapi_decrypt(&bytes)?)
+            .map(Some).map_err(|_| "Saved API key is invalid".into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Could not read saved API key: {e}")),
+    }
+}
+
+fn remove_if_present(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Could not remove saved API key: {e}")),
     }
 }
 
 pub fn save_api_key(api_key: &str) -> Result<(), String> {
-    let trimmed = api_key.trim();
-    if trimmed.is_empty() {
-        return delete_api_key();
-    }
-
-    cleanup_legacy_key_file();
-
-    let mut saved_somewhere = false;
-    let mut err_msg = String::new();
-
-    // 1. Save to Windows Credential Manager
-    if let Ok(entry) = Entry::new(SERVICE_NAME, USER_NAME) {
-        if let Err(e) = entry.set_password(trimmed) {
-            err_msg.push_str(&format!("Credential Manager write error: {e}; "));
-        } else {
-            saved_somewhere = true;
+    let path = encrypted_fallback_path().ok_or("Windows app data directory is unavailable")?;
+    let key = api_key.trim();
+    if key.is_empty() {
+        // Do not let a stale plaintext file resurrect a deleted key.
+        if let Some(legacy) = legacy_plain_key_path() {
+            remove_if_present(&legacy)?;
         }
+        return remove_if_present(&path);
     }
-
-    // 2. Save DPAPI-encrypted file fallback
-    if let Some(enc_path) = encrypted_fallback_path() {
-        match dpapi_encrypt(trimmed.as_bytes()) {
-            Ok(encrypted_bytes) => {
-                if let Err(e) = std::fs::write(&enc_path, encrypted_bytes) {
-                    err_msg.push_str(&format!("DPAPI file write error: {e}; "));
-                } else {
-                    saved_somewhere = true;
-                }
-            }
-            Err(e) => {
-                err_msg.push_str(&format!("DPAPI encryption error: {e}; "));
-            }
-        }
+    let bytes = dpapi_encrypt(key.as_bytes())?;
+    // Write to a temporary file in the same directory; replace only after the
+    // entire protected blob was written successfully.
+    let temp = path.with_extension("enc.tmp");
+    std::fs::write(&temp, bytes).map_err(|e| format!("Could not write saved API key: {e}"))?;
+    if let Err(e) = std::fs::rename(&temp, &path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("Could not replace saved API key: {e}"));
     }
-
-    if saved_somewhere {
-        println!("[Spitit Credentials] API key saved successfully.");
-        Ok(())
-    } else {
-        Err(format!("Failed to save API key to any storage: {err_msg}"))
+    if let Some(legacy) = legacy_plain_key_path() {
+        remove_if_present(&legacy)?;
     }
+    Ok(())
 }
 
 pub fn get_api_key() -> Result<String, String> {
-    cleanup_legacy_key_file();
-
-    // 1. Try Windows Credential Manager
-    if let Ok(entry) = Entry::new(SERVICE_NAME, USER_NAME) {
-        if let Ok(key) = entry.get_password() {
-            let trimmed = key.trim().to_string();
-            if !trimmed.is_empty() {
-                println!("[Spitit Credentials] Loaded API key from Windows Credential Manager.");
-                // Ensure DPAPI fallback is kept in sync
-                if let Some(enc_path) = encrypted_fallback_path() {
-                    if !enc_path.exists() {
-                        if let Ok(enc_bytes) = dpapi_encrypt(trimmed.as_bytes()) {
-                            let _ = std::fs::write(enc_path, enc_bytes);
-                        }
-                    }
-                }
-                return Ok(trimmed);
-            }
+    let path = encrypted_fallback_path().ok_or("Windows app data directory is unavailable")?;
+    if let Some(key) = read_encrypted(&path)? {
+        if let Some(legacy) = legacy_plain_key_path() {
+            let _ = remove_if_present(&legacy);
         }
+        return Ok(key);
     }
-
-    // 2. Fallback: DPAPI-encrypted file
-    if let Some(enc_path) = encrypted_fallback_path() {
-        if enc_path.exists() {
-            if let Ok(enc_bytes) = std::fs::read(&enc_path) {
-                if let Ok(dec_bytes) = dpapi_decrypt(&enc_bytes) {
-                    if let Ok(key) = String::from_utf8(dec_bytes) {
-                        let trimmed = key.trim().to_string();
-                        if !trimmed.is_empty() {
-                            println!("[Spitit Credentials] Loaded API key from DPAPI-encrypted fallback.");
-                            // Re-sync back to Credential Manager if possible
-                            if let Ok(entry) = Entry::new(SERVICE_NAME, USER_NAME) {
-                                let _ = entry.set_password(&trimmed);
-                            }
-                            return Ok(trimmed);
-                        }
-                    }
-                }
-            }
-        }
+    if let Some(legacy) = legacy_plain_key_path() {
+        let key = std::fs::read_to_string(&legacy)
+            .map_err(|e| format!("Could not read legacy key: {e}"))?.trim().to_owned();
+        // Non-recursive, and remove the old file only after encrypted storage succeeds.
+        save_api_key(&key)?;
+        return Ok(key);
     }
-
-    println!("[Spitit Credentials] No API key found in storage.");
     Ok(String::new())
 }
 
-pub fn delete_api_key() -> Result<(), String> {
-    cleanup_legacy_key_file();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    if let Ok(entry) = Entry::new(SERVICE_NAME, USER_NAME) {
-        let _ = entry.delete_credential();
+    #[test]
+    fn dpapi_round_trip() {
+        let secret = b"test-only-value-not-an-api-key";
+        let blob = dpapi_encrypt(secret).unwrap();
+        assert_ne!(blob, secret);
+        assert_eq!(dpapi_decrypt(&blob).unwrap(), secret);
+        assert!(dpapi_decrypt(b"invalid blob").is_err());
     }
-
-    if let Some(enc_path) = encrypted_fallback_path() {
-        let _ = std::fs::remove_file(enc_path);
-    }
-
-    println!("[Spitit Credentials] API key deleted.");
-    Ok(())
 }

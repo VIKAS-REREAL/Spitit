@@ -103,7 +103,7 @@ Audio capture uses `cpal` with WASAPI (Windows Audio Session API) in shared mode
 Transcriptions stream over encrypted HTTPS directly to Groq's low-latency inference endpoints:
 - **Whisper Inference**: `whisper-large-v3-turbo` model provides speech-to-text conversion typically within 200–400 ms.
 - **Hinglish Post-Processing**: When Hinglish mode is active, the transcription is cleaned using a specialized `llama-3.1-8b-instant` prompt that normalizes messy transliterations into clean Roman-script Hinglish without altering the underlying meaning.
-- **Direct BYOK Authentication**: Calls use the user's personal Groq API key stored in Windows Credential Manager.
+- **Direct BYOK Authentication**: Calls use the user's personal Groq API key protected by Windows DPAPI.
 
 ---
 
@@ -119,8 +119,8 @@ When dictation completes:
 
 ## 7. Storage, Security & Telemetry
 
-### Windows Credential Manager (`keyring`)
-API keys are never stored in plain text, JSON files, or application settings. They are encrypted and persisted exclusively within the native Windows Credential Manager under the `Spitit` service target.
+### Windows Data Protection (DPAPI)
+API keys are never stored in plain text, JSON files, or application settings. They are encrypted for the current user with Windows DPAPI and saved in the local app-data directory.
 
 ### Local SQLite Database
 Settings, history, and usage statistics are stored in an embedded SQLite database (`rusqlite`) in `%APPDATA%\com.rereal.spitit\spitit.db`:

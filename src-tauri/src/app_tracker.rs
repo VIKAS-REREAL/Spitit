@@ -39,6 +39,8 @@ pub struct AppInfo {
     pub exe_path: String,
     pub icon_data_url: Option<String>,
     pub hwnd: isize,
+    #[serde(skip)]
+    pub pid: u32,
 }
 
 struct CacheEntry {
@@ -60,26 +62,10 @@ impl AppTracker {
     }
 
     pub fn get_current_app(&self) -> AppInfo {
-        unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.0.is_null() {
-                return self
-                    .last_valid_app
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .unwrap_or_else(fallback_app_info);
-            }
-            if let Some(app) = self.resolve_app_for_hwnd_checked(hwnd) {
-                app
-            } else {
-                self.last_valid_app
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .unwrap_or_else(fallback_app_info)
-            }
-        }
+        let hwnd = unsafe { GetForegroundWindow() };
+        // Never use the last foreground window as an auto-paste destination.
+        if hwnd.0.is_null() { return fallback_app_info(); }
+        self.resolve_app_for_hwnd_checked(hwnd).unwrap_or_else(fallback_app_info)
     }
 
     #[allow(dead_code)]
@@ -152,20 +138,7 @@ impl AppTracker {
             if stem_lower.contains("whatsapp") || title_lower.contains("whatsapp") {
                 display_name = "WhatsApp".to_string();
             } else if stem_lower == "explorer" {
-                if !window_title.is_empty() && window_title != "File Explorer" {
-                    display_name = window_title.clone();
-                } else {
-                    display_name = "File Explorer".to_string();
-                }
-            } else if stem_lower == "applicationframehost" {
-                if !window_title.is_empty() {
-                    display_name = window_title
-                        .split('-')
-                        .next()
-                        .unwrap_or(&window_title)
-                        .trim()
-                        .to_string();
-                }
+                display_name = "File Explorer".to_string();
             } else if stem_lower == "chrome"
                 || stem_lower == "msedge"
                 || stem_lower == "brave"
@@ -202,13 +175,6 @@ impl AppTracker {
                     display_name = "Reddit".to_string();
                 } else if title_lower.contains("linkedin") {
                     display_name = "LinkedIn".to_string();
-                } else if !window_title.is_empty() {
-                    if let Some(pos) = window_title.rfind(" - ") {
-                        let prefix = window_title[..pos].trim();
-                        if !prefix.is_empty() && prefix.len() <= 20 {
-                            display_name = prefix.to_string();
-                        }
-                    }
                 }
             } else if stem_lower == "code" {
                 display_name = "VS Code".to_string();
@@ -252,11 +218,14 @@ impl AppTracker {
                 }
             };
 
+            let mut window_pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut window_pid));
             let app_info = AppInfo {
                 name: display_name,
                 exe_path,
                 icon_data_url,
                 hwnd: hwnd.0 as isize,
+                pid: window_pid,
             };
 
             *self.last_valid_app.lock().unwrap() = Some(app_info.clone());
@@ -271,6 +240,7 @@ fn fallback_app_info() -> AppInfo {
         exe_path: "".to_string(),
         icon_data_url: None,
         hwnd: 0,
+        pid: 0,
     }
 }
 
@@ -281,6 +251,7 @@ fn fallback_app_info_with_hwnd(hwnd: isize) -> AppInfo {
         exe_path: "".to_string(),
         icon_data_url: None,
         hwnd,
+        pid: 0,
     }
 }
 

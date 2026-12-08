@@ -345,28 +345,32 @@ fn start_pill_drag(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_api_key(state: tauri::State<AppState>) -> Result<String, String> {
-    let mem = state.api_key.lock().unwrap().clone();
-    if !mem.is_empty() {
-        return Ok(mem);
-    }
-    let k = credentials::get_api_key()?;
-    if !k.is_empty() {
-        *state.api_key.lock().unwrap() = k.clone();
-    }
-    Ok(k)
+fn has_api_key(state: tauri::State<AppState>) -> bool {
+    !state.api_key.lock().unwrap().is_empty()
+}
+
+fn require_main(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() == "main" { Ok(()) } else { Err("This action is only available in Settings.".into()) }
 }
 
 #[tauri::command]
-fn save_api_key(state: tauri::State<AppState>, api_key: String) -> Result<(), String> {
-    let trimmed = api_key.trim().to_string();
-    *state.api_key.lock().unwrap() = trimmed.clone();
-    credentials::save_api_key(&trimmed)
+fn save_api_key(window: tauri::WebviewWindow, state: tauri::State<AppState>, api_key: String) -> Result<(), String> {
+    require_main(&window)?;
+    let trimmed = api_key.trim();
+    if !trimmed.is_empty() && !transcriber::valid_api_key(trimmed) {
+        return Err("Enter a valid Groq key beginning with gsk_.".into());
+    }
+    let mut saved = state.api_key.lock().unwrap();
+    credentials::save_api_key(trimmed)?;
+    *saved = trimmed.to_owned();
+    Ok(())
 }
 
 #[tauri::command]
-async fn test_api_key(api_key: String) -> Result<String, String> {
-    transcriber::test_connection(&api_key).await
+async fn test_api_key(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>, api_key: String) -> Result<String, String> {
+    require_main(&window)?;
+    let key = if api_key.trim().is_empty() { state.api_key.lock().unwrap().clone() } else { api_key };
+    transcriber::test_connection(&key).await
 }
 
 #[tauri::command]
@@ -561,8 +565,14 @@ fn is_clipboard_history_enabled() -> bool {
     }
 }
 
+const ALLOWED_DESTINATIONS: &[&str] = &[
+    "ms-settings:sound", "ms-settings:clipboard", "ms-settings:privacy-microphone",
+    "https://console.groq.com/keys", "https://spitit.in/privacy.html",
+];
+
 #[tauri::command]
 fn open_windows_settings(uri: String) -> Result<(), String> {
+    if !ALLOWED_DESTINATIONS.contains(&uri.as_str()) { return Err("This destination is not supported.".into()); }
     unsafe {
         let wide: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
         let open_verb: Vec<u16> = "open\0".encode_utf16().collect();
@@ -584,6 +594,7 @@ fn open_windows_settings(uri: String) -> Result<(), String> {
 
 #[tauri::command]
 fn is_autostart_enabled() -> bool {
+    if !can_configure_autostart() { return false; }
     unsafe {
         let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
             .encode_utf16()
@@ -617,37 +628,35 @@ fn get_current_exe_clean() -> Result<std::path::PathBuf, String> {
     Ok(exe)
 }
 
-pub fn cleanup_redundant_start_menu_shortcut() {
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let programs_dir = std::path::PathBuf::from(appdata)
-            .join("Microsoft")
-            .join("Windows")
-            .join("Start Menu")
-            .join("Programs");
-        let lnk_path = programs_dir.join("Spitit.lnk");
-        if lnk_path.exists() {
-            let _ = std::fs::remove_file(&lnk_path);
-        }
-        let startup_lnk = programs_dir.join("Startup").join("Spitit.lnk");
-        if startup_lnk.exists() {
-            let _ = std::fs::remove_file(&startup_lnk);
-        }
-    }
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentPackageFullName(length: *mut u32, name: *mut u16) -> i32;
 }
 
 #[tauri::command]
-fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
-    let appdata_opt = std::env::var_os("APPDATA");
-    let startup_lnk = appdata_opt.map(|appdata| {
-        let dir = std::path::PathBuf::from(appdata)
-            .join("Microsoft")
-            .join("Windows")
-            .join("Start Menu")
-            .join("Programs")
-            .join("Startup");
-        dir.join("Spitit.lnk")
-    });
+fn can_configure_autostart() -> bool {
+    const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
+    let mut length = 0;
+    // The sizing call returns ERROR_INSUFFICIENT_BUFFER for an MSIX process.
+    unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) == APPMODEL_ERROR_NO_PACKAGE }
+}
 
+#[tauri::command]
+fn set_autostart_enabled(window: tauri::WebviewWindow, state: tauri::State<AppState>, app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    require_main(&window)?;
+    if !can_configure_autostart() { return Err("Startup is not available in the Microsoft Store package.".into()); }
+    update_autostart_registration(enabled)?;
+    let mut current = state.settings.lock().unwrap();
+    let mut next = current.clone();
+    next.start_with_windows = enabled;
+    settings::save_settings(&next)?;
+    *current = next;
+    publish_preferences(&app, &state, &current);
+    Ok(())
+}
+
+fn update_autostart_registration(enabled: bool) -> Result<(), String> {
+    let current_exe = if enabled { Some(get_current_exe_clean()?) } else { None };
     unsafe {
         let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
             .encode_utf16()
@@ -665,27 +674,15 @@ fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
         .ok()
         .map_err(|e| format!("RegOpenKeyExW failed: {e}"))?;
 
-        let res = if enabled {
-            let current_exe = get_current_exe_clean()?;
+        let res = if let Some(current_exe) = current_exe {
             // Pass --autostart flag so launch starts silently in system tray without splash
             let val = format!("\"{}\" --autostart", current_exe.display());
             let val_w: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
             let bytes = std::slice::from_raw_parts(val_w.as_ptr() as *const u8, val_w.len() * 2);
-            let reg_res = RegSetValueExW(hkey, PCWSTR(name.as_ptr()), 0, REG_SZ, Some(bytes));
-
-            // Clean up any old duplicate startup shortcut to prevent duplicate Startup tiles
-            if let Some(lnk) = startup_lnk {
-                let _ = std::fs::remove_file(lnk);
-            }
-
-            reg_res
+            RegSetValueExW(hkey, PCWSTR(name.as_ptr()), 0, REG_SZ, Some(bytes))
         } else {
-            let reg_res = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
-            // Remove from Windows Startup folder
-            if let Some(lnk) = startup_lnk {
-                let _ = std::fs::remove_file(lnk);
-            }
-            reg_res
+            let res = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
+            if res == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND { windows::Win32::Foundation::ERROR_SUCCESS } else { res }
         };
         let _ = RegCloseKey(hkey);
         res.ok().map_err(|e| format!("Registry write failed: {e}"))
@@ -713,6 +710,9 @@ fn delete_history_item(state: tauri::State<AppState>, id: i64) -> Result<(), Str
 fn clear_history(state: tauri::State<AppState>) -> Result<(), String> {
     state.db.clear_history()
 }
+
+#[tauri::command]
+fn has_persistent_history(state: tauri::State<AppState>) -> bool { state.db.is_persistent() }
 
 #[tauri::command]
 fn get_dashboard_stats(state: tauri::State<AppState>) -> Result<DashboardStats, String> {
@@ -821,7 +821,7 @@ fn copy_failed_raw(state: tauri::State<AppState>) -> Result<(), String> {
         .as_ref()
         .and_then(|failed| failed.dictation.input.raw_english())
         .ok_or_else(|| "No unformatted English transcript to copy.".to_owned())?;
-    paster::paste_text(raw, 0, false)
+    paster::paste_text(raw, 0, 0, false)
 }
 
 struct Dictation {
@@ -867,17 +867,14 @@ fn show_pill(app: &tauri::AppHandle) {
 
 async fn process_dictation(app: tauri::AppHandle, mut dictation: Dictation, retry: bool) {
     let state = app.state::<AppState>();
-    let mut key = state.api_key.lock().unwrap().clone();
-    if key.is_empty() {
-        key = credentials::get_api_key().unwrap_or_default();
-    }
+    let key = state.api_key.lock().unwrap().clone();
     let settings = state.settings.lock().unwrap().clone();
     // Provider calls have bounded audio/text timeouts. An error
     // preserves whichever stage was last reached, without an automatic resend.
     match transcriber::transcribe(&mut dictation.input, &key, &dictation.language).await {
         Ok(text) => {
             let can_auto_paste = settings.auto_paste && !retry;
-            let paste_result = paster::paste_text(&text, dictation.target.hwnd, can_auto_paste);
+            let paste_result = paster::paste_text(&text, dictation.target.hwnd, dictation.target.pid, can_auto_paste);
             let word_count = text.split_whitespace().count();
             let duration = dictation.duration;
             let wpm = if duration >= 0.5 {
@@ -969,7 +966,10 @@ pub fn run() {
 
     let tracker = Arc::new(AppTracker::new());
     let init_key = credentials::get_api_key().unwrap_or_default();
-    let db = Arc::new(DbManager::init().expect("Failed to initialize SQLite database"));
+    let db = Arc::new(DbManager::init().or_else(|e| {
+        eprintln!("[Spitit] Local database unavailable: {e}");
+        DbManager::temporary()
+    }).expect("Could not initialize temporary database"));
 
     // Audio callbacks
     let app_handle_for_audio: Arc<Mutex<Option<tauri::AppHandle>>> = Arc::new(Mutex::new(None));
@@ -1028,22 +1028,16 @@ pub fn run() {
                 }
             }
 
-            // Remove any redundant Start Menu shortcuts so only the official package tile exists (Policy 10.1.1.11)
-            cleanup_redundant_start_menu_shortcut();
-
-            // Dynamically self-heal autostart registration if enabled
-            if initial_settings.start_with_windows {
-                let _ = set_autostart_enabled(true);
-            }
-
             // Keep main application window hidden on launch
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.hide();
             }
 
             // Present Splash Screen centered on application launch
-            if let Some(splash_win) = app.get_webview_window("splash") {
-                show_splash_window(&splash_win);
+            if !is_autostart_launch {
+                if let Some(splash_win) = app.get_webview_window("splash") {
+                    show_splash_window(&splash_win);
+                }
             }
 
             // Setup System Tray
@@ -1282,7 +1276,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_api_key,
+            has_api_key,
             save_api_key,
             test_api_key,
             get_all_settings,
@@ -1292,6 +1286,7 @@ pub fn run() {
             is_clipboard_history_enabled,
             open_windows_settings,
             is_autostart_enabled,
+            can_configure_autostart,
             set_autostart_enabled,
             reset_pill_position,
             save_pill_position,
@@ -1314,6 +1309,7 @@ pub fn run() {
             delete_history_item,
             clear_history,
             get_dashboard_stats,
+            has_persistent_history,
             reset_stats,
             get_hotkey_presets,
             set_app_language,

@@ -20,6 +20,7 @@ fn db_path() -> Result<PathBuf, String> {
 
 pub struct DbManager {
     conn: Mutex<Connection>,
+    persistent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +65,18 @@ impl DbManager {
         let path = db_path()?;
         let conn = Connection::open(&path).map_err(|e| format!("SQLite open error: {e}"))?;
 
+        Self::prepare(conn, true)
+    }
+
+    pub fn temporary() -> Result<Self, String> {
+        let conn = Connection::open_in_memory().map_err(|e| format!("Temporary storage error: {e}"))?;
+        Self::prepare(conn, false)
+    }
+
+    pub fn is_persistent(&self) -> bool { self.persistent }
+
+    fn prepare(conn: Connection, persistent: bool) -> Result<Self, String> {
+        conn.pragma_update(None, "secure_delete", true).map_err(|e| format!("SQLite privacy setting failed: {e}"))?;
         // 1. Text history table (capped at 500 rows, privacy-sensitive)
         conn.execute(
             "CREATE TABLE IF NOT EXISTS text_history (
@@ -108,6 +121,7 @@ impl DbManager {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            persistent,
         })
     }
 
@@ -416,42 +430,7 @@ mod tests {
     use super::*;
 
     impl DbManager {
-        pub fn new_in_memory() -> Self {
-            let conn = Connection::open_in_memory().unwrap();
-            conn.execute(
-                "CREATE TABLE text_history (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    text TEXT NOT NULL,
-                    word_count INTEGER NOT NULL,
-                    duration_secs REAL NOT NULL,
-                    wpm INTEGER NOT NULL,
-                    app_name TEXT NOT NULL,
-                    app_icon TEXT,
-                    language TEXT NOT NULL,
-                    timestamp_ms INTEGER NOT NULL,
-                    formatted_date TEXT NOT NULL
-                );",
-                [],
-            )
-            .unwrap();
-
-            conn.execute(
-                "CREATE TABLE usage_stats (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp_ms INTEGER NOT NULL,
-                    word_count INTEGER NOT NULL,
-                    duration_secs REAL NOT NULL,
-                    app_name TEXT NOT NULL,
-                    language TEXT NOT NULL
-                );",
-                [],
-            )
-            .unwrap();
-
-            Self {
-                conn: Mutex::new(conn),
-            }
-        }
+        pub fn new_in_memory() -> Self { Self::temporary().unwrap() }
     }
 
     #[test]

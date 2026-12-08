@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Paste the transcribed text into the target window, respecting settings.
-pub fn paste_text(text: &str, target_hwnd_val: isize, auto_paste: bool) -> Result<(), String> {
+pub fn paste_text(text: &str, target_hwnd_val: isize, target_pid: u32, auto_paste: bool) -> Result<(), String> {
     if text.is_empty() {
         return Ok(());
     }
@@ -48,7 +48,13 @@ pub fn paste_text(text: &str, target_hwnd_val: isize, auto_paste: bool) -> Resul
 
     // 3. Ensure target window is in foreground
     let target_hwnd = HWND(target_hwnd_val as *mut _);
-    if unsafe { IsWindow(target_hwnd).as_bool() } {
+    if !matches_target(target_hwnd, target_pid) {
+        return Err("ERR_PASTE_COPIED: Original window closed or unavailable.".into());
+    }
+    if is_window_elevated(target_hwnd) && !is_current_process_elevated() {
+        return Err("ERR_ELEVATED: The transcript was copied; administrator windows can’t receive auto-paste.".into());
+    }
+    {
         let current_fg = unsafe { GetForegroundWindow() };
         if current_fg != target_hwnd {
             unsafe {
@@ -59,16 +65,12 @@ pub fn paste_text(text: &str, target_hwnd_val: isize, auto_paste: bool) -> Resul
             sleep(Duration::from_millis(40));
         }
 
-        // Check if target window is elevated
-        if is_window_elevated(target_hwnd) && !is_current_process_elevated() {
-            return Err("ERR_ELEVATED: Spitit cannot auto-paste into an Administrator/Elevated window. Your dictation has been copied to clipboard — press Ctrl+V manually.".into());
-        }
     }
 
     // Don't send Ctrl+V into whatever happens to be active if the target closed,
     // Windows refused focus, or the user switched windows while we were waiting.
     sleep(Duration::from_millis(50));
-    if unsafe { GetForegroundWindow() } != target_hwnd || target_hwnd.0.is_null() {
+    if unsafe { GetForegroundWindow() } != target_hwnd || !matches_target(target_hwnd, target_pid) {
         return Err(
             "ERR_PASTE_COPIED: Target window unavailable. Transcript copied to clipboard.".into(),
         );
@@ -197,9 +199,19 @@ fn send_ctrl_v() -> Result<(), String> {
         if sent == inputs.len() as u32 {
             Ok(())
         } else {
-            Err("Failed to send keyboard input events".into())
+            // Release any synthetic modifier/key whose key-up was not sent.
+            if sent == 1 || sent == 3 { let _ = SendInput(&inputs[3..], std::mem::size_of::<INPUT>() as i32); }
+            if sent == 2 { let _ = SendInput(&inputs[2..], std::mem::size_of::<INPUT>() as i32); }
+            Err("ERR_PASTE_COPIED: Windows rejected the paste shortcut.".into())
         }
     }
+}
+
+fn matches_target(hwnd: HWND, expected_pid: u32) -> bool {
+    if expected_pid == 0 || hwnd.0.is_null() || !unsafe { IsWindow(hwnd).as_bool() } { return false; }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+    pid == expected_pid
 }
 
 fn create_key_input(vk: u16, flags: u32) -> INPUT {

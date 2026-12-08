@@ -114,11 +114,14 @@ Write-Host "Using executable: $ExePath"
 
 # Format 4-part version for MSIX (e.g. 3.0.0 -> 3.0.0.0)
 $cleanVer = $Version.TrimStart("v")
-$parts = $cleanVer.Split(".")
-while ($parts.Count -lt 4) {
-    $parts += "0"
+if ($cleanVer -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(\.0)?$') {
+    throw "Use a three-part numeric Store version with optional zero revision."
 }
-$quadVersion = ($parts[0..3] -join ".")
+$parts = $cleanVer.Split('.')
+if ([int]$parts[0] -eq 0 -or ($parts | Where-Object { [int]$_ -gt 65535 })) {
+    throw "Store version components must fit UInt16, and major must be nonzero."
+}
+$quadVersion = ($parts[0..2] -join '.') + '.0'
 Write-Host "Quad Version for Manifest: $quadVersion"
 
 # Prepare staging layout folder
@@ -150,28 +153,26 @@ foreach ($icon in $requiredIcons) {
     if (Test-Path $src) {
         Copy-Item -Path $src -Destination (Join-Path $assetsDir $icon) -Force
     } else {
-        Write-Warning "Icon missing: $src"
+        throw "Required package image missing: $src"
     }
 }
 
 # Generate AppxManifest.xml from template
 $templatePath = Join-Path $PSScriptRoot "AppxManifest.template.xml"
 $manifestContent = Get-Content -Path $templatePath -Raw
-$manifestContent = $manifestContent.Replace("{{PACKAGE_NAME}}", $PackageName)
-$manifestContent = $manifestContent.Replace("{{PUBLISHER}}", $Publisher)
+$manifestContent = $manifestContent.Replace("{{PACKAGE_NAME}}", [Security.SecurityElement]::Escape($PackageName))
+$manifestContent = $manifestContent.Replace("{{PUBLISHER}}", [Security.SecurityElement]::Escape($Publisher))
 $manifestContent = $manifestContent.Replace("{{VERSION}}", $quadVersion)
-$manifestContent = $manifestContent.Replace("{{DISPLAY_NAME}}", $DisplayName)
-$manifestContent = $manifestContent.Replace("{{PUBLISHER_DISPLAY_NAME}}", $PublisherDisplayName)
+$manifestContent = $manifestContent.Replace("{{DISPLAY_NAME}}", [Security.SecurityElement]::Escape($DisplayName))
+$manifestContent = $manifestContent.Replace("{{PUBLISHER_DISPLAY_NAME}}", [Security.SecurityElement]::Escape($PublisherDisplayName))
+[xml]$manifest = $manifestContent
+if ($manifest.Package.Identity.Name -ne $PackageName -or $manifest.Package.Identity.Publisher -ne $Publisher -or $manifest.Package.Properties.PublisherDisplayName -ne $PublisherDisplayName) {
+    throw "Generated manifest identity does not match the configured identity."
+}
 
 $manifestDest = Join-Path $layoutDir "AppxManifest.xml"
 [System.IO.File]::WriteAllText($manifestDest, $manifestContent, [System.Text.UTF8Encoding]::new($false))
 Write-Host "Generated AppxManifest.xml successfully."
-
-# Guarantee signing certificate subject exactly matches manifest Publisher attribute
-if ($manifestContent -match 'Publisher="([^"]+)"') {
-    $Publisher = $matches[1]
-    Write-Host "Aligned Signing Certificate Subject to Manifest Publisher: $Publisher"
-}
 
 # Ensure output directory exists
 if (-not (Test-Path $OutputDir)) {
@@ -185,7 +186,7 @@ if (Test-Path $outputMsix) {
 
 # Run makeappx pack
 Write-Host "Packing MSIX with makeappx..."
-& $makeAppx pack /d $layoutDir /p $outputMsix /nv /o
+& $makeAppx pack /d $layoutDir /p $outputMsix /o
 if ($LASTEXITCODE -ne 0) {
     Write-Host "makeappx failed with exit code $LASTEXITCODE. Displaying manifest contents for debugging:"
     Get-Content $manifestDest | ForEach-Object { Write-Host $_ }
@@ -227,7 +228,7 @@ if (-not $SkipSign) {
                 -CertStoreLocation "Cert:\CurrentUser\My" `
                 -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
 
-            # Export companion public certificate (.cer) for installation into Trusted Root
+            # Export companion public certificate (.cer) for explicit trust in Trusted People on a dev VM
             Export-Certificate -Cert $cert -FilePath $cerOutput -Force | Out-Null
             Write-Host "Exported companion public certificate: $cerOutput"
 
@@ -257,9 +258,10 @@ if (-not $SkipSign) {
             }
         }
 
+        if ($LASTEXITCODE -ne 0) { throw "SignTool failed: $LASTEXITCODE" }
         Write-Host "MSIX package signed successfully! Digital signature is attached."
     } else {
-        Write-Warning "signtool.exe not found in Windows SDK. MSIX remains unsigned."
+        throw "signtool.exe is required unless -SkipSign is used."
     }
 } else {
     Write-Host "SkipSign specified. MSIX package left unsigned."
@@ -267,7 +269,7 @@ if (-not $SkipSign) {
 
 # Copy companion certificate installer helper if available
 $installerHelper = Join-Path $PSScriptRoot "install-certificate.ps1"
-if (Test-Path $installerHelper) {
+if (-not $SkipSign -and (Test-Path $installerHelper)) {
     Copy-Item -Path $installerHelper -Destination (Join-Path $OutputDir "install-certificate.ps1") -Force
 }
 

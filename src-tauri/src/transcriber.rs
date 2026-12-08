@@ -88,6 +88,8 @@ impl TranscriptionError {
 fn client() -> Result<Client, TranscriptionError> {
     Client::builder()
         .timeout(AUDIO_TIMEOUT)
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .build()
         .map_err(request_error)
@@ -350,12 +352,17 @@ async fn edit_text(
 }
 
 /// Test connection to Groq API.
+pub fn valid_api_key(key: &str) -> bool {
+    key.starts_with("gsk_") && key.len() > 4 && key.len() <= 256 &&
+        key.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
 pub async fn test_connection(api_key: &str) -> Result<String, String> {
     let trimmed = api_key.trim();
     if trimmed.is_empty() {
         return Err("No API key provided.".into());
     }
-    if !trimmed.starts_with("gsk_") {
+    if !valid_api_key(trimmed) {
         return Err("Invalid API key format (should start with 'gsk_').".into());
     }
 

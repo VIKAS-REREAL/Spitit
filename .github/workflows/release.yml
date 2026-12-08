@@ -26,7 +26,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: "npm"
 
       - name: Setup Rust Toolchain
@@ -49,15 +49,13 @@ jobs:
       - name: Extract Tag Version
         id: vars
         shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="${GITHUB_REF#refs/tags/}"
-          fi
-          VERSION="${TAG#v}"
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-          echo "TAG=$TAG" >> $GITHUB_ENV
+          [[ "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release tag"; exit 1; }
+          [[ "$GITHUB_REF" == "refs/tags/$REQUESTED_TAG" ]] || { echo "Run releases only from the matching tag"; exit 1; }
+          echo "VERSION=${REQUESTED_TAG#v}" >> "$GITHUB_ENV"
+          echo "TAG=$REQUESTED_TAG" >> "$GITHUB_ENV"
 
       - name: Build Tauri Application Bundle
         run: npx @tauri-apps/cli build
@@ -72,7 +70,8 @@ jobs:
             -PackageName "VikasNath.Spitit" `
             -Publisher "CN=0AE03DC8-0A8C-4F03-A557-E8A19893C1E6" `
             -PublisherDisplayName "VikasNath" `
-            -OutputDir "release-artifacts"
+            -OutputDir "store-artifacts" `
+            -SkipSign
 
       - name: Collect & Name Release Artifacts
         shell: bash
@@ -84,9 +83,6 @@ jobs:
 
           # Copy Portable executable with fixed versioned naming
           cp src-tauri/target/release/spitit-v3.exe release-artifacts/Spitit_${{ env.VERSION }}_portable.exe 2>/dev/null || cp src-tauri/target/release/Spitit.exe release-artifacts/Spitit_${{ env.VERSION }}_portable.exe 2>/dev/null || true
-
-          # Copy install-certificate helper script if present
-          cp msix/install-certificate.ps1 release-artifacts/ 2>/dev/null || true
 
           # Compute SHA-256 Checksums for all release assets
           cd release-artifacts
@@ -100,6 +96,13 @@ jobs:
           path: release-artifacts/*
           if-no-files-found: warn
 
+      - name: Upload unsigned Partner Center candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: spitit-v${{ env.VERSION }}-store-candidate
+          path: store-artifacts/*.msix
+          if-no-files-found: error
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -110,9 +113,6 @@ jobs:
           files: |
             release-artifacts/Spitit_${{ env.VERSION }}_x64-setup.exe
             release-artifacts/Spitit_${{ env.VERSION }}_portable.exe
-            release-artifacts/Spitit_${{ env.VERSION }}_x64.msix
-            release-artifacts/Spitit_${{ env.VERSION }}_cert.cer
-            release-artifacts/install-certificate.ps1
             release-artifacts/SHA256SUMS.txt
           body: |
             ## Spitit v${{ env.VERSION }}
@@ -120,17 +120,10 @@ jobs:
             ### Official Downloads (Windows 10 & 11, 64-bit)
             - **Installer (NSIS Setup - Recommended):** `Spitit_${{ env.VERSION }}_x64-setup.exe`
             - **Standalone Portable:** `Spitit_${{ env.VERSION }}_portable.exe`
-            - **Signed MSIX Package:** `Spitit_${{ env.VERSION }}_x64.msix`
-            - **Companion Certificate:** `Spitit_${{ env.VERSION }}_cert.cer` *(for MSIX sideloading)*
-            - **Certificate Installer:** `install-certificate.ps1`
             - **Checksums:** `SHA256SUMS.txt`
             
-            ### Installing the MSIX Package
-            - **Via Microsoft Store:** No extra steps required.
-            - **Direct Download (Sideloading):**
-              1. Right-click `install-certificate.ps1` and choose **Run with PowerShell** (or open `Spitit_${{ env.VERSION }}_cert.cer` -> Install Certificate -> Local Machine -> Trusted Root Certification Authorities).
-              2. Double-click `Spitit_${{ env.VERSION }}_x64.msix` to install.
-            
+            For Microsoft Store builds, install from the Store. No test certificates are required.
+
             ### Verification
             Verify the integrity of downloaded files with PowerShell:
             ```powershell

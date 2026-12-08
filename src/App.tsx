@@ -127,7 +127,7 @@ const DEFAULT_SETTINGS: UserSettings = {
   copy_to_clipboard: true,
   play_sound: true,
   sound_volume: 70,
-  start_with_windows: true,
+  start_with_windows: false,
   pill_edge_animation: true,
   minimum_hold_time_ms: 250,
   silence_threshold: 0.0015,
@@ -145,6 +145,10 @@ export default function App() {
 
   // API Key state
   const [apiKey, setApiKey] = useState("");
+  const [hasKey, setHasKey] = useState(false);
+  const [canAutostart, setCanAutostart] = useState(false);
+  const [startupError, setStartupError] = useState(false);
+  const [persistentHistory, setPersistentHistory] = useState(true);
   const [showKey, setShowKey] = useState(false);
   const [keyStatus, setKeyStatus] = useState<string>("");
   const [keyStatusType, setKeyStatusType] = useState<"idle" | "testing" | "success" | "error">("idle");
@@ -173,12 +177,12 @@ export default function App() {
     const splashTimer = setTimeout(() => setShowSplash(false), 800);
 
     // 1. Load API key
-    invoke<string>("get_api_key")
+    invoke<boolean>("has_api_key")
       .then((k) => {
         if (k) {
-          setApiKey(k);
+          setHasKey(true);
           setKeyStatusType("success");
-          setKeyStatus("Connected & verified");
+          setKeyStatus("A Groq key is saved. Test Connection to verify it.");
         } else {
           setKeyStatusType("idle");
           setKeyStatus("Enter your Groq key to activate voice dictation");
@@ -186,6 +190,9 @@ export default function App() {
         }
       })
       .catch(() => {});
+
+    invoke<boolean>("has_persistent_history").then(setPersistentHistory).catch(() => {});
+    invoke<boolean>("can_configure_autostart").then(setCanAutostart).catch(() => {});
 
     // 2. Load Settings
     invoke<UserSettings>("get_all_settings")
@@ -291,7 +298,7 @@ export default function App() {
   };
 
   const handleTestKey = async () => {
-    if (!apiKey.trim()) {
+    if (!apiKey.trim() && !hasKey) {
       setKeyStatusType("error");
       setKeyStatus("Please enter an API key first.");
       return;
@@ -312,10 +319,27 @@ export default function App() {
     try {
       await invoke("save_api_key", { apiKey: apiKey.trim() });
       setKeyStatusType("success");
-      setKeyStatus("API Key securely saved in Windows Credential Manager.");
+      setHasKey(true);
+      setApiKey("");
+      setShowKey(false);
+      setKeyStatus("API key saved with Windows encryption.");
     } catch (err: any) {
       setKeyStatusType("error");
       setKeyStatus(`Failed to save: ${err}`);
+    }
+  };
+
+  const handleRemoveKey = async () => {
+    try {
+      await invoke("save_api_key", { apiKey: "" });
+      setHasKey(false);
+      setApiKey("");
+      setShowKey(false);
+      setKeyStatusType("idle");
+      setKeyStatus("Saved Groq key removed.");
+    } catch {
+      setKeyStatusType("error");
+      setKeyStatus("Could not remove the saved key.");
     }
   };
 
@@ -509,7 +533,7 @@ export default function App() {
                 </svg>
               </span>
               <span className="win-nav-label">API Key</span>
-              {!apiKey && <span className="win-nav-badge-warn">!</span>}
+              {!hasKey && <span className="win-nav-badge-warn">!</span>}
             </button>
 
             <button
@@ -590,15 +614,15 @@ export default function App() {
               </div>
 
               {/* Hero Status Card */}
-              <div className={`win-hero-card ${!apiKey ? "warning-card" : ""}`}>
+              <div className={`win-hero-card ${!hasKey ? "warning-card" : ""}`}>
                 <div className="win-hero-left">
-                  <div className={`win-hero-dot ${!apiKey ? "warning" : ""}`} />
+                  <div className={`win-hero-dot ${!hasKey ? "warning" : ""}`} />
                   <div>
                     <div className="win-hero-title">
-                      {apiKey ? "Voice Engine Ready" : "Setup Required: Groq API Key Needed"}
+                      {hasKey ? "Voice Engine Ready" : "Setup Required: Groq API Key Needed"}
                     </div>
                     <div className="win-hero-sub">
-                      {apiKey ? (
+                      {hasKey ? (
                         <>
                           {settings.mode === "hold" ? "Hold" : "Press"} <strong>{activeHotkeyDisplay}</strong> to speak anywhere.
                         </>
@@ -609,7 +633,7 @@ export default function App() {
                   </div>
                 </div>
                 <div className="win-hero-badges">
-                  {!apiKey ? (
+                  {!hasKey ? (
                     <button
                       className="win-btn-primary small"
                       onClick={() => setActiveTab("api_key")}
@@ -923,7 +947,8 @@ export default function App() {
                 </div>
 
                 <div className="win-sandbox-wrap">
-                  {!apiKey && (
+                  {!persistentHistory && <div role="status" className="win-info-card">Local storage is unavailable. Dictation works, but history and stats are temporary until you restart and storage is available.</div>}
+                  {!hasKey && (
                     <div style={{ marginBottom: "12px", padding: "10px 14px", background: "rgba(255, 213, 5, 0.08)", border: "1px solid rgba(255, 213, 5, 0.35)", borderRadius: "8px", fontSize: "13px", color: "#FFD505", display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px" }}>
                       <span>⚠️ <strong>Groq API key required:</strong> Please add your API key in the Groq API Key tab to enable voice dictation.</span>
                       <button className="win-btn-primary small" onClick={() => setActiveTab("api_key")} style={{ padding: "4px 12px", fontSize: "11px", whiteSpace: "nowrap" }}>Add Key</button>
@@ -967,7 +992,8 @@ export default function App() {
                     <input
                       type={showKey ? "text" : "password"}
                       className="win-input"
-                      placeholder="gsk_xxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                      placeholder={hasKey ? "Key saved · enter a replacement" : "gsk_…"}
+                      autoComplete="off" spellCheck={false}
                       value={apiKey}
                       onChange={(e) => setApiKey(e.target.value)}
                     />
@@ -980,7 +1006,7 @@ export default function App() {
                     </button>
                   </div>
                   <span className="win-hint">
-                    Key is persisted in Windows Credential Manager with hardware security.
+                    The saved key is encrypted for this Windows user and isn’t read back into the dashboard.
                   </span>
                 </div>
 
@@ -1000,9 +1026,10 @@ export default function App() {
                   <button className="win-btn-secondary" onClick={handleTestKey}>
                     Test Connection
                   </button>
-                  <button className="win-btn-primary" onClick={handleSaveKey}>
+                  <button className="win-btn-primary" disabled={!apiKey.trim()} onClick={handleSaveKey}>
                     Save API Key
                   </button>
+                  {hasKey && <button className="win-btn-secondary" onClick={handleRemoveKey}>Remove saved key</button>}
                 </div>
               </div>
 
@@ -1327,6 +1354,7 @@ export default function App() {
               <div className="win-pane-header">
                 <h2>System & Integrations</h2>
                 <p>Configure startup behavior, auto-paste, and microphone devices.</p>
+                <button className="win-btn-secondary small" onClick={() => openWindowsSettings("https://spitit.in/privacy.html")}>Privacy policy</button>
               </div>
 
               <div className="win-card">
@@ -1334,16 +1362,17 @@ export default function App() {
                 <div className="win-card-row">
                   <div>
                     <h3 className="win-card-title">Launch on Windows Startup</h3>
-                    <p className="win-card-desc">Starts silently in system tray without opening windows or splash.</p>
+                    <p className="win-card-desc">{canAutostart ? "Opt in to start Spitit in the tray when you sign in." : "Not available in the Microsoft Store package."}</p>
+                    {startupError && <p className="win-card-desc" role="alert">Couldn’t change Windows startup.</p>}
                   </div>
                   <label className="win-switch">
                     <input
                       type="checkbox"
-                      checked={settings.start_with_windows}
+                      checked={canAutostart && settings.start_with_windows}
+                      disabled={!canAutostart}
                       onChange={(e) => {
-                        const val = e.target.checked;
-                        updateSetting("start_with_windows", val);
-                        invoke("set_autostart_enabled", { enabled: val }).catch(() => {});
+                        setStartupError(false);
+                        invoke("set_autostart_enabled", { enabled: e.target.checked }).catch(() => setStartupError(true));
                       }}
                     />
                     <span className="win-slider" />
@@ -1370,23 +1399,6 @@ export default function App() {
 
                 <div className="win-divider" />
 
-                {/* Always Copy to Clipboard */}
-                <div className="win-card-row">
-                  <div>
-                    <h3 className="win-card-title">Always Copy to Clipboard</h3>
-                    <p className="win-card-desc">Ensures text is retained in clipboard for manual pasting.</p>
-                  </div>
-                  <label className="win-switch">
-                    <input
-                      type="checkbox"
-                      checked={settings.copy_to_clipboard}
-                      onChange={(e) => updateSetting("copy_to_clipboard", e.target.checked)}
-                    />
-                    <span className="win-slider" />
-                  </label>
-                </div>
-
-                <div className="win-divider" />
 
                 {/* Windows Clipboard History Status Check */}
                 <div className="win-card-row">
