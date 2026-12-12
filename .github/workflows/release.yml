@@ -10,12 +10,17 @@ on:
         description: "Release tag (e.g. v3.0.0)"
         required: true
         default: "v3.0.0"
+      store_run_id:
+        description: "Optional: publish the unsigned MSIX from this completed release run to the existing tag (no rebuild)"
+        required: false
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build-release:
+    if: github.event_name != 'workflow_dispatch' || inputs.store_run_id == ''
     name: Build & Package Windows Release
     runs-on: windows-latest
 
@@ -136,3 +141,81 @@ jobs:
             ### Notes
             - See [SECURITY.md](https://github.com/VIKAS-REREAL/Spitit/blob/main/SECURITY.md) for vulnerability reporting.
             - See [TRADEMARK.md](https://github.com/VIKAS-REREAL/Spitit/blob/main/TRADEMARK.md) for brand guidelines.
+
+  attach-store-package:
+    name: Attach verified unsigned MSIX to existing release
+    if: github.event_name == 'workflow_dispatch' && inputs.store_run_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      SOURCE_RUN: ${{ inputs.store_run_id }}
+    steps:
+      - name: Verify the source run, then download and validate its MSIX
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          sha=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq 'select(.object.type == "commit") | .object.sha')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN" | jq -e --arg sha "$sha" --arg tag "$TAG" '
+            .status == "completed" and .conclusion == "success" and .head_sha == $sha and
+            .head_branch == $tag and .path == ".github/workflows/release.yml"'
+          gh release view "$TAG" --json isDraft,isPrerelease | jq -e '(.isDraft or .isPrerelease) | not'
+          version="${TAG#v}"
+          package="Spitit_${version}_x64.msix"
+          gh run download "$SOURCE_RUN" --name "spitit-$TAG-store-candidate" --dir store-package
+          python3 - "$version" "$package" <<'PY_CHECK'
+          import sys
+          from pathlib import Path
+          from xml.etree import ElementTree
+          from zipfile import ZipFile
+
+          version, package = sys.argv[1:]
+          files = list(Path('store-package').iterdir())
+          assert files == [Path('store-package') / package], files
+          with ZipFile(files[0]) as msix:
+              assert 'appxsignature.p7x' not in {name.lower() for name in msix.namelist()}
+              assert msix.testzip() is None
+              manifest = ElementTree.fromstring(msix.read('AppxManifest.xml'))
+              identity = manifest.find('{*}Identity').attrib
+              assert identity['Name'] == 'VikasNath.Spitit', identity
+              assert identity['Version'] == f'{version}.0', identity
+              assert identity['ProcessorArchitecture'] == 'x64', identity
+          PY_CHECK
+          printf 'PACKAGE=%s\nSOURCE_SHA=%s\n' "$package" "$sha" >> "$GITHUB_ENV"
+
+      - name: Attach the package and verify the public asset digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" == "$SOURCE_SHA" ]]
+          digest=$(sha256sum "store-package/$PACKAGE" | cut -d' ' -f1)
+          gh release upload "$TAG" "store-package/$PACKAGE#Unsigned MSIX – Microsoft Partner Center" --clobber
+          gh api "repos/$GH_REPO/releases/tags/$TAG" | jq -e --arg name "$PACKAGE" --arg digest "sha256:$digest" '
+            .assets[] | select(.name == $name and .state == "uploaded" and .digest == $digest) | {name, digest}'
+          gh release view "$TAG" --json body --jq .body > notes.md
+          python3 - "$PACKAGE" "$digest" <<'PY_NOTES'
+          import sys
+          from pathlib import Path
+
+          package, digest = sys.argv[1:]
+          path = Path('notes.md')
+          start = '<!-- store-package-start -->'
+          end = '<!-- store-package-end -->'
+          notes = path.read_text().replace(' The Microsoft Store package is separate from these GitHub downloads.', '')
+          if start in notes:
+              before, _, remainder = notes.partition(start)
+              _, _, after = remainder.partition(end)
+              notes = before.rstrip() + '\n' + after.lstrip('\n')
+          path.write_text(notes.rstrip() + f'\n\n{start}\n### Microsoft Store package\n\n'
+              f'`{package}` is **unsigned** and intended for upload to Microsoft Partner Center, not direct installation. '
+              f'For direct Windows installation, use the setup EXE above.\n\n'
+              f'MSIX SHA-256: `{digest}`\n{end}\n')
+          PY_NOTES
+          gh release edit "$TAG" --notes-file notes.md
