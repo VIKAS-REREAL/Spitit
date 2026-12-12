@@ -3910,7 +3910,7 @@ dependencies = [
 
 [[package]]
 name = "spitit-v3"
-version = "3.0.2"
+version = "3.0.3"
 dependencies = [
  "arboard",
  "cpal",

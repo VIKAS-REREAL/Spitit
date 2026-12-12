@@ -4,7 +4,7 @@
 //! 2. Resolves packaged UWP/Store apps by checking child CoreWindow.
 //! 3. Retries failed lookups rather than caching None forever.
 //! 4. Non-blocking asynchronous icon extraction.
-//! 5. Captures target window at hotkey press for deterministic paste.
+//! 5. Resolves labels independently of the window identity used for paste.
 
 use image::{ImageBuffer, ImageFormat, Rgba};
 use serde::Serialize;
@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, FindWindowExW, GetClassLongPtrW, GetForegroundWindow, GetIconInfo, GetWindowTextW,
+    DestroyIcon, FindWindowExW, GetClassLongPtrW, GetIconInfo, GetWindowTextW,
     GetWindowThreadProcessId, SendMessageTimeoutW, EVENT_SYSTEM_FOREGROUND, GCLP_HICON,
     GCLP_HICONSM, HICON, ICONINFO, ICON_BIG, ICON_SMALL, SMTO_ABORTIFHUNG, WM_GETICON,
 };
@@ -36,11 +36,7 @@ pub const WINEVENT_SKIPOWNPROCESS: u32 = 2;
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfo {
     pub name: String,
-    pub exe_path: String,
     pub icon_data_url: Option<String>,
-    pub hwnd: isize,
-    #[serde(skip)]
-    pub pid: u32,
 }
 
 struct CacheEntry {
@@ -57,13 +53,6 @@ impl AppTracker {
         Self {
             cache: Arc::new(Mutex::new(HashMap::new())),
         }
-    }
-
-    pub fn get_current_app(&self) -> AppInfo {
-        let hwnd = unsafe { GetForegroundWindow() };
-        // Never use the last foreground window as an auto-paste destination.
-        if hwnd.0.is_null() { return fallback_app_info(); }
-        self.resolve_app_for_hwnd_checked(hwnd).unwrap_or_else(fallback_app_info)
     }
 
     pub fn resolve_app_for_hwnd_checked(&self, hwnd: HWND) -> Option<AppInfo> {
@@ -205,28 +194,15 @@ impl AppTracker {
                 }
             };
 
-            let mut window_pid = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut window_pid));
-            let app_info = AppInfo {
-                name: display_name,
-                exe_path,
-                icon_data_url,
-                hwnd: hwnd.0 as isize,
-                pid: window_pid,
-            };
-
-            Some(app_info)
+            Some(AppInfo { name: display_name, icon_data_url })
         }
     }
 }
 
-fn fallback_app_info() -> AppInfo {
+pub(crate) fn fallback_app_info() -> AppInfo {
     AppInfo {
         name: "Active App".to_string(),
-        exe_path: "".to_string(),
         icon_data_url: None,
-        hwnd: 0,
-        pid: 0,
     }
 }
 

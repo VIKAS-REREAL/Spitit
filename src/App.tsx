@@ -1,3 +1,4 @@
+import { version as appVersion } from "../package.json";
 import { DICTATION_PRESETS, presetName } from "./dictationPresets";
 import React, { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -429,7 +430,7 @@ export default function App() {
         <div className="win-titlebar-left">
           <img src="/icon.svg" alt="Spitit" className="win-titlebar-icon" />
           <span className="win-titlebar-name">Spitit</span>
-          <span className="win-titlebar-badge">v3.0.2</span>
+          <span className="win-titlebar-badge">v{appVersion}</span>
         </div>
 
         <div className="win-titlebar-spacer" />
@@ -941,7 +942,7 @@ export default function App() {
                   <div>
                     <h3 className="win-card-title">Voice Dictation Sandbox</h3>
                     <p className="win-card-desc">
-                      Test dictating here using your shortcut. Text pastes automatically.
+                      Use your shortcut to preview your latest dictation here. To test auto-paste, use a text field in another app.
                     </p>
                   </div>
                 </div>

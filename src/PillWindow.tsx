@@ -6,7 +6,6 @@ import { Pill, PillState } from "./components/Pill";
 
 interface ForegroundApp {
   name: string;
-  exe_path: string;
   icon_data_url: string | null;
   hwnd?: number;
 }
@@ -35,7 +34,6 @@ export default function PillWindow() {
   const [edgeAnimEnabled, setEdgeAnimEnabled] = useState<boolean>(true);
   const [activeApp, setActiveApp] = useState<ForegroundApp>({
     name: "Spitit",
-    exe_path: "",
     icon_data_url: null,
   });
 
@@ -163,7 +161,7 @@ export default function PillWindow() {
           ERR_TRANSLATE: ["English translation failed", "Retry to translate the saved transcript without uploading audio again."],
           ERR_FORMAT: ["Formatting failed", "Copy the raw transcript now, or retry formatting without uploading audio again."],
           ERR_ELEVATED: ["Copied to clipboard", "The destination runs as administrator. Press Ctrl+V there to paste."],
-          ERR_PASTE_COPIED: ["Copied to clipboard", "Spitit couldn't safely auto-paste. Press Ctrl+V where you want the text."],
+          ERR_PASTE_COPIED: ["Copied to clipboard", `${details || "Spitit couldn’t safely auto-paste."} Press Ctrl+V where you want the text.`],
         };
         const [title, message, action] = messages[code] ?? [retryInfo ? "Groq request failed" : "Dictation error", details || raw];
         setState("error");

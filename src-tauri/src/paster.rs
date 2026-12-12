@@ -18,11 +18,52 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, IsWindow,
+    GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId, IsWindow,
 };
 
+/// A foreground window identity captured at the instant the shortcut fires.
+/// Display metadata and a focused browser/editor child are deliberately not part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PasteTarget {
+    pub(crate) hwnd: isize,
+    pub(crate) pid: u32,
+}
+
+impl PasteTarget {
+    pub(crate) fn capture() -> Option<Self> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() || hwnd == GetShellWindow() {
+                return None;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == std::process::id() {
+                return None;
+            }
+            let mut class_name = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut class_name) as usize;
+            // No process queries, icon lookups or inter-window messages in the keyboard hook.
+            if len == 0 || ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+                "MultitaskingViewFrame", "TaskSwitcherWnd", "XamlExplorerHostIslandWindow"]
+                .iter().any(|name| name.encode_utf16().eq(class_name[..len].iter().copied())) {
+                return None;
+            }
+            Some(Self { hwnd: hwnd.0 as isize, pid })
+        }
+    }
+
+    pub(crate) fn window(self) -> HWND {
+        HWND(self.hwnd as *mut _)
+    }
+
+    fn matches(self, hwnd: isize, pid: u32) -> bool {
+        self.hwnd == hwnd && self.pid == pid
+    }
+}
+
 /// Paste the transcribed text into the target window, respecting settings.
-pub fn paste_text(text: &str, target_hwnd_val: isize, target_pid: u32, auto_paste: bool) -> Result<(), String> {
+pub(crate) fn paste_text(text: &str, target: Option<PasteTarget>, auto_paste: bool) -> Result<(), String> {
     if text.is_empty() {
         return Ok(());
     }
@@ -39,27 +80,24 @@ pub fn paste_text(text: &str, target_hwnd_val: isize, target_pid: u32, auto_past
         return Ok(());
     }
 
-    // 2. Wait for physical modifier keys to be released so SendInput isn't corrupted
+    let target = target.ok_or("ERR_PASTE_COPIED: No app window was active when dictation started.")?;
     if !wait_for_modifiers_release() {
-        return Err(
-            "ERR_PASTE_COPIED: Shortcut still held. Transcript copied to clipboard.".into(),
-        );
+        return Err("ERR_PASTE_COPIED: The shortcut keys were still held.".into());
     }
 
-    // 3. Ensure target window is in foreground
-    let target_hwnd = HWND(target_hwnd_val as *mut _);
-    if !matches_target(target_hwnd, target_pid) {
-        return Err("ERR_PASTE_COPIED: Original window closed or unavailable.".into());
+    let hwnd = target.window();
+    if !unsafe { IsWindow(hwnd).as_bool() } {
+        return Err("ERR_PASTE_COPIED: The original window closed.".into());
     }
-    if is_window_elevated(target_hwnd) && !is_current_process_elevated() {
-        return Err("ERR_ELEVATED: The transcript was copied; administrator windows can’t receive auto-paste.".into());
+    if is_window_elevated(hwnd) && !is_current_process_elevated() {
+        return Err("ERR_ELEVATED".into());
     }
-    // Never raise the original window: focus can change intentionally while
-    // speech is being processed. Leave the result on the clipboard instead.
-    if unsafe { GetForegroundWindow() } != target_hwnd || !matches_target(target_hwnd, target_pid) {
-        return Err(
-            "ERR_PASTE_COPIED: Target window unavailable. Transcript copied to clipboard.".into(),
-        );
+    // Never raise a different window. Recheck both identities immediately before injection.
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)); }
+    if !target.matches(foreground.0 as isize, pid) {
+        return Err("ERR_PASTE_COPIED: The original window is no longer active.".into());
     }
 
     // 5. Simulate Ctrl+V
@@ -188,13 +226,6 @@ fn send_ctrl_v() -> Result<(), String> {
     }
 }
 
-fn matches_target(hwnd: HWND, expected_pid: u32) -> bool {
-    if expected_pid == 0 || hwnd.0.is_null() || !unsafe { IsWindow(hwnd).as_bool() } { return false; }
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
-    pid == expected_pid
-}
-
 fn create_key_input(vk: u16, flags: u32) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -207,5 +238,19 @@ fn create_key_input(vk: u16, flags: u32) -> INPUT {
                 dwExtraInfo: 0,
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PasteTarget;
+
+    #[test]
+    fn auto_paste_rejects_different_window_or_owner() {
+        let original = PasteTarget { hwnd: 10, pid: 20 };
+        assert!(original.matches(10, 20));
+        assert!(!original.matches(11, 20));
+        assert!(!original.matches(10, 21));
+        assert!(!original.matches(0, 0));
     }
 }

@@ -32,3 +32,12 @@ Raw passes through the English transcript without a cleanup stage. English prese
 ## Fn feasibility (research only)
 
 [Microsoft PowerToys documentation](https://learn.microsoft.com/en-us/windows/powertoys/keyboard-manager) says the physical Fn key cannot be remapped in most cases, whereas F1–F24 can. On many keyboards the firmware handles Fn and Windows sees only the resulting function key or media action. A Windows app can test whether a specific key combination produces a recognizable event, but a missing event cannot distinguish an absent Fn key from one handled by firmware. No Fn binding, detector, or driver has been added. For future testing: which laptop/keyboard models matter, do the top-row keys currently emit F1–F12 or media controls, and would a normal Windows-visible function-key chord be acceptable instead of physical Fn?
+
+## First-dictation regression check (3.0.3 candidate)
+
+1. Quit every running Spitit instance from its tray menu, then launch the commit-labeled test executable. Check the dashboard says `v3.0.3`. Ensure Auto-Paste is on.
+2. Open a fresh Notepad window, click the editor once, and dictate without clicking again. Check that the pill never takes the caret and the first transcript pastes once. Repeat after a fresh launch and in your original app/text field.
+3. Repeat with Hold and Toggle. Change tabs or fields inside the original browser window during processing; paste should go to its current field. In a separate run, switch to a different window before completion; it should remain active and receive no keystrokes. Ctrl+V manually should retrieve the result.
+4. If it fails, capture the exact pill message, app name, whether the caret stayed visible, and the shortcut/mode. Do not send your Groq key or private transcript.
+
+The original foreground window is captured by the shortcut hook. Icon/executable lookup only determines the label and cannot invalidate the paste destination. The pill is shown without activation. The in-app Sandbox previews the latest transcript; use another app for a real auto-paste test.

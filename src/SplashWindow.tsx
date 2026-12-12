@@ -1,3 +1,4 @@
+import { version as appVersion } from "../package.json";
 import { useState, useEffect, useRef, Component, ErrorInfo, ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import iconSvg from "./assets/icon.svg";
@@ -122,7 +123,7 @@ class SplashErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySta
                   Spitit
                 </span>
                 <span className="splash-version-badge" data-tauri-drag-region>
-                  v3.0.2
+                  v{appVersion}
                 </span>
               </div>
               <div className="splash-tagline" data-tauri-drag-region>
@@ -289,7 +290,7 @@ function SplashContent() {
               Spitit
             </span>
             <span className="splash-version-badge" data-tauri-drag-region>
-              v3.0.2
+              v{appVersion}
             </span>
           </div>
 

@@ -8,6 +8,7 @@
 //! 6. Minimum hold time tap threshold: taps shorter than threshold are dropped before API/pill.
 //! 7. Watchdog and automatic re-arm for sleep/wake and timeout resilience.
 
+use crate::paster::PasteTarget;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -53,8 +54,8 @@ pub enum EngineState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HotkeyEvent {
-    StartCandidate,
+pub(crate) enum HotkeyEvent {
+    StartCandidate(Option<PasteTarget>),
     StartConfirmed,
     Stop,
     Cancel,
@@ -442,7 +443,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
             if let Ok(mut lock) = HOOK_STATE.lock() {
                 if let Some(state) = lock.as_mut() {
-                    handle_raw_key_event(state, vk, is_down, is_up);
+                    handle_raw_key_event(state, vk, is_down, is_up, PasteTarget::capture);
                 }
             }
         }
@@ -451,7 +452,13 @@ unsafe extern "system" fn low_level_keyboard_proc(
     CallNextHookEx(None, n_code, wparam, lparam)
 }
 
-fn handle_raw_key_event(state: &mut HookSharedState, vk: u32, is_down: bool, is_up: bool) {
+fn handle_raw_key_event(
+    state: &mut HookSharedState,
+    vk: u32,
+    is_down: bool,
+    is_up: bool,
+    capture_target: impl FnOnce() -> Option<PasteTarget>,
+) {
     let was_active = matches_preset(state.preset_id, &state.pressed_keys);
     if is_up {
         state.pressed_keys.remove(&vk);
@@ -474,7 +481,7 @@ fn handle_raw_key_event(state: &mut HookSharedState, vk: u32, is_down: bool, is_
             state.candidate_seq = state.candidate_seq.wrapping_add(1);
             let seq = state.candidate_seq;
             let min_hold = state.min_hold_time;
-            let _ = state.event_tx.send(HotkeyEvent::StartCandidate);
+            let _ = state.event_tx.send(HotkeyEvent::StartCandidate(capture_target()));
             thread::spawn(move || {
                 thread::sleep(min_hold);
                 if let Some(s) = HOOK_STATE.lock().unwrap().as_mut() {
@@ -485,7 +492,7 @@ fn handle_raw_key_event(state: &mut HookSharedState, vk: u32, is_down: bool, is_
             });
         }
         (ActivationMode::Toggle, EngineState::Idle) => {
-            let _ = state.event_tx.send(HotkeyEvent::StartCandidate);
+            let _ = state.event_tx.send(HotkeyEvent::StartCandidate(capture_target()));
             confirm_candidate(state);
         }
         (ActivationMode::Toggle, EngineState::Recording) => stop_recording(state),
@@ -521,8 +528,8 @@ mod tests {
     #[test]
     fn escape_is_left_to_the_foreground_app() {
         let (mut s, rx) = state(ActivationMode::Toggle, EngineState::Recording);
-        handle_raw_key_event(&mut s, 0x1b, true, false);
-        handle_raw_key_event(&mut s, 0x1b, false, true);
+        handle_raw_key_event(&mut s, 0x1b, true, false, || None);
+        handle_raw_key_event(&mut s, 0x1b, false, true, || None);
         assert_eq!(s.engine_state, EngineState::Recording);
         assert!(rx.try_recv().is_err());
         assert!(cancel_active(&mut s));
@@ -538,7 +545,7 @@ mod tests {
             if watchdog {
                 release_hold(&mut s);
             } else {
-                handle_raw_key_event(&mut s, VK_RMENU, false, true);
+                handle_raw_key_event(&mut s, VK_RMENU, false, true, || None);
             }
             assert_eq!(rx.try_recv(), Ok(HotkeyEvent::TapIgnored));
             assert!(rx.try_recv().is_err());
@@ -562,8 +569,8 @@ mod tests {
         stop_recording(&mut s);
         assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Stop));
         finish_session(&mut s);
-        handle_raw_key_event(&mut s, VK_RMENU, true, false); // repeat while still down
-        handle_raw_key_event(&mut s, VK_RMENU, false, true);
+        handle_raw_key_event(&mut s, VK_RMENU, true, false, || None); // repeat while still down
+        handle_raw_key_event(&mut s, VK_RMENU, false, true, || None);
         assert_eq!(s.engine_state, EngineState::Idle);
         assert!(rx.try_recv().is_err());
     }
@@ -571,13 +578,14 @@ mod tests {
     #[test]
     fn toggle_requires_a_fresh_chord_not_auto_repeat_or_release() {
         let (mut s, rx) = state(ActivationMode::Toggle, EngineState::Idle);
-        handle_raw_key_event(&mut s, VK_RMENU, true, false);
-        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartCandidate));
+        let target = PasteTarget { hwnd: 123, pid: 456 };
+        handle_raw_key_event(&mut s, VK_RMENU, true, false, || Some(target));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartCandidate(Some(target))));
         assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartConfirmed));
-        handle_raw_key_event(&mut s, VK_RMENU, true, false);
-        handle_raw_key_event(&mut s, VK_RMENU, false, true);
+        handle_raw_key_event(&mut s, VK_RMENU, true, false, || None);
+        handle_raw_key_event(&mut s, VK_RMENU, false, true, || None);
         assert!(rx.try_recv().is_err());
-        handle_raw_key_event(&mut s, VK_RMENU, true, false);
+        handle_raw_key_event(&mut s, VK_RMENU, true, false, || None);
         assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Stop));
     }
 

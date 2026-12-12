@@ -54,6 +54,7 @@ jobs:
         run: |
           [[ "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release tag"; exit 1; }
           [[ "$GITHUB_REF" == "refs/tags/$REQUESTED_TAG" ]] || { echo "Run releases only from the matching tag"; exit 1; }
+          node scripts/check-version.mjs "$REQUESTED_TAG" || exit 1
           echo "VERSION=${REQUESTED_TAG#v}" >> "$GITHUB_ENV"
           echo "TAG=$REQUESTED_TAG" >> "$GITHUB_ENV"
 
@@ -79,14 +80,14 @@ jobs:
           mkdir -p release-artifacts
 
           # Copy NSIS Setup installer with fixed versioned naming
-          cp src-tauri/target/release/bundle/nsis/*.exe release-artifacts/Spitit_${{ env.VERSION }}_x64-setup.exe 2>/dev/null || true
+          cp src-tauri/target/release/bundle/nsis/*.exe release-artifacts/Spitit_${{ env.VERSION }}_x64-setup.exe
 
           # Copy Portable executable with fixed versioned naming
-          cp src-tauri/target/release/spitit-v3.exe release-artifacts/Spitit_${{ env.VERSION }}_portable.exe 2>/dev/null || cp src-tauri/target/release/Spitit.exe release-artifacts/Spitit_${{ env.VERSION }}_portable.exe 2>/dev/null || true
+          cp src-tauri/target/release/spitit-v3.exe release-artifacts/Spitit_${{ env.VERSION }}_portable.exe
 
           # Compute SHA-256 Checksums for all release assets
           cd release-artifacts
-          sha256sum $(ls -1 Spitit_${{ env.VERSION }}_* 2>/dev/null) > SHA256SUMS.txt
+          sha256sum Spitit_${{ env.VERSION }}_*.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload Build Artifacts to Actions Run
@@ -94,7 +95,7 @@ jobs:
         with:
           name: spitit-v${{ env.VERSION }}-release-artifacts
           path: release-artifacts/*
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Upload unsigned Partner Center candidate
         uses: actions/upload-artifact@v4
@@ -108,6 +109,7 @@ jobs:
         with:
           name: "Spitit v${{ env.VERSION }}"
           tag_name: ${{ env.TAG }}
+          fail_on_unmatched_files: true
           draft: false
           prerelease: false
           files: |

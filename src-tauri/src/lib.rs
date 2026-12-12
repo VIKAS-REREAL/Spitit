@@ -11,7 +11,8 @@ mod recorder;
 mod settings;
 mod transcriber;
 
-use app_tracker::{AppInfo, AppTracker};
+use app_tracker::{fallback_app_info, AppInfo, AppTracker};
+use paster::PasteTarget;
 use db::{DashboardStats, DbManager, HistoryRecord};
 use hotkey::{ActivationMode, HotkeyEvent, HotkeyManager, ValidationResult};
 use recorder::{list_input_devices, AudioDeviceInfo, AudioRecorder};
@@ -40,7 +41,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetSystemMetrics, GetWindowLongW, GetWindowRect, SetForegroundWindow,
     SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
 };
 
@@ -821,13 +822,14 @@ fn copy_failed_raw(state: tauri::State<AppState>) -> Result<(), String> {
         .as_ref()
         .and_then(|failed| failed.dictation.input.raw_english())
         .ok_or_else(|| "No unformatted English transcript to copy.".to_owned())?;
-    paster::paste_text(raw, 0, 0, false)
+    paster::paste_text(raw, None, false)
 }
 
 struct Dictation {
     input: DictationInput,
     language: String,
     target: AppInfo,
+    paste_target: Option<PasteTarget>,
     duration: f32,
 }
 
@@ -861,7 +863,14 @@ impl FailedDictation {
 
 fn show_pill(app: &tauri::AppHandle) {
     if let Some(pill) = app.get_webview_window("pill") {
-        let _ = pill.show();
+        if let Ok(raw) = pill.hwnd() {
+            // ShowWindow(SW_SHOW) can activate a hidden window on its first show.
+            // Explicitly show the overlay without moving keyboard focus.
+            unsafe {
+                let _ = SetWindowPos(HWND(raw.0 as _), HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            }
+        }
     }
 }
 
@@ -874,7 +883,7 @@ async fn process_dictation(app: tauri::AppHandle, mut dictation: Dictation, retr
     match transcriber::transcribe(&mut dictation.input, &key, &dictation.language).await {
         Ok(text) => {
             let can_auto_paste = settings.auto_paste && !retry;
-            let paste_result = paster::paste_text(&text, dictation.target.hwnd, dictation.target.pid, can_auto_paste);
+            let paste_result = paster::paste_text(&text, dictation.paste_target, can_auto_paste);
             let word_count = text.split_whitespace().count();
             let duration = dictation.duration;
             let wpm = if duration >= 0.5 {
@@ -1174,7 +1183,7 @@ pub fn run() {
                 while let Ok(event) = rx.recv() {
                     let app_state = handle_worker.state::<AppState>();
                     match event {
-                        HotkeyEvent::StartCandidate => {
+                        HotkeyEvent::StartCandidate(paste_target) => {
                             // Do not overwrite the recoverable clip or hit the provider again
                             // while its Retry-After window is still active.
                             let cooldown_event = app_state
@@ -1191,14 +1200,16 @@ pub fn run() {
                                 continue;
                             }
                             let prefs = app_state.settings.lock().unwrap().clone();
-                            let target = tracker_worker.get_current_app();
                             match app_state
                                 .recorder
                                 .start(prefs.microphone_device, prefs.quiet_voice)
                             {
                                 Ok(()) => {
+                                    let target = paste_target
+                                        .and_then(|t| tracker_worker.resolve_app_for_hwnd_checked(t.window()))
+                                        .unwrap_or_else(fallback_app_info);
                                     let _ = handle_worker.emit("dictation_target", &target);
-                                    captured_app = Some((target, prefs.language));
+                                    captured_app = Some((target, paste_target, prefs.language));
                                 }
                                 Err(e) => {
                                     captured_app = None;
@@ -1226,7 +1237,7 @@ pub fn run() {
                             app_state.hotkey_mgr.finish();
                         }
                         HotkeyEvent::Stop => {
-                            let Some((target, language)) = captured_app.take() else {
+                            let Some((target, paste_target, language)) = captured_app.take() else {
                                 app_state.hotkey_mgr.finish();
                                 continue;
                             };
@@ -1248,6 +1259,7 @@ pub fn run() {
                                 input: DictationInput::Audio(wav),
                                 language,
                                 target,
+                                paste_target,
                                 duration: app_state.recorder.get_last_duration(),
                             };
                             rt.spawn(process_dictation(handle_worker.clone(), dictation, false));
