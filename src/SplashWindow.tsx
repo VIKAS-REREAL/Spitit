@@ -10,6 +10,15 @@ type Settings = { microphone_device: string; mode: "hold" | "toggle"; hotkey_pre
 type Shortcut = { id: number; name: string; keys_label: string };
 const steps = ["Groq key", "Microphone", "Try dictation"];
 const getMessage = (err: unknown) => String(err).replace(/^ERR_[A-Z_]+:\s*/, "");
+const practiceErrors: Record<string, string> = {
+  ERR_NO_SPEECH: "No speech was heard. Speak a short sentence before stopping the test.",
+  ERR_NO_API_KEY: "Go back and add a Groq key before trying dictation.",
+  ERR_INVALID_KEY: "Groq rejected the saved key. Go back and verify a replacement.",
+  ERR_RATE_LIMIT: "Groq is rate limiting requests. Wait briefly before trying again.",
+  ERR_NETWORK: "Couldn’t reach Groq. Check your connection and try again.",
+  ERR_TIMEOUT: "Groq didn’t respond in time. Try again when your connection is stable.",
+};
+type PracticePhase = "idle" | "starting" | "button" | "shortcut" | "processing";
 
 export default function SplashWindow() {
   const [step, setStep] = useState(0);
@@ -24,7 +33,8 @@ export default function SplashWindow() {
   const [shortcuts, setShortcuts] = useState<Shortcut[]>([]);
   const [message, setMessage] = useState("");
   const [preview, setPreview] = useState("");
-  const [trying, setTrying] = useState(false);
+  const [practice, setPractice] = useState<PracticePhase>("idle");
+  const trying = practice !== "idle";
   const heading = useRef<HTMLHeadingElement>(null);
   const sample = useRef<HTMLTextAreaElement>(null);
 
@@ -41,17 +51,26 @@ export default function SplashWindow() {
 
   useEffect(() => {
     const load = () => {
-      setStep(0); setMessage(""); setKey(""); setPreview(""); setTrying(false);
+      setStep(0); setMessage(""); setKey(""); setPreview(""); setPractice("idle");
       invoke<boolean>("has_api_key").then(setHasKey).catch(() => {});
       invoke<Settings>("get_all_settings").then((s) => { setMic(s.microphone_device); setMode(s.mode); setShortcut(s.hotkey_preset); }).catch(() => {});
       invoke<Shortcut[]>("get_hotkey_presets").then(setShortcuts).catch(() => {});
     };
     load();
     const restart = listen("onboarding_opened", load);
-    const transcript = listen<string>("onboarding_transcript", ({ payload }) => { setPreview(payload); setMessage(""); setTrying(false); });
-    const state = listen<string>("recording_state", ({ payload }) => {
-      if (payload === "recording") setTrying(true);
-      else if (payload === "cancelled" || payload.startsWith("error:")) setTrying(false);
+    const transcript = listen<string>("onboarding_transcript", ({ payload }) => { setPreview(payload); setMessage(""); setPractice("idle"); });
+    const state = listen<string>("onboarding_capture_state", ({ payload }) => {
+      if (payload === "recording:button" || payload === "recording:shortcut") {
+        setPreview(""); setMessage(""); setPractice(payload === "recording:button" ? "button" : "shortcut");
+      } else if (payload === "processing") setPractice("processing");
+      else {
+        setPractice("idle");
+        if (payload.startsWith("error:")) {
+          const detail = payload.slice(6);
+          const code = detail.split(":", 1)[0];
+          setMessage(practiceErrors[code] ?? (detail.includes(":") ? getMessage(detail) : "The practice test couldn’t finish. Check the pill and try again."));
+        } else if (payload === "short_tap") setMessage("Hold both keys while you speak, or click Record test instead.");
+      }
     });
     return () => { for (const sub of [restart, transcript, state]) sub.then((off) => off()).catch(() => {}); };
   }, []);
@@ -86,7 +105,15 @@ export default function SplashWindow() {
   const selectShortcut = (newMode: Settings["mode"], newShortcut: number) => void task(async () => {
     await invoke("save_onboarding_options", { microphone: mic, mode: newMode, hotkeyPreset: newShortcut });
     setMode(newMode); setShortcut(newShortcut);
+    sample.current?.focus({ preventScroll: true });
   });
+  const recordTest = (record: boolean) => {
+    setMessage("");
+    if (record) setPractice("starting");
+    invoke("onboarding_recording", { record }).catch((err) => {
+      setPractice("idle"); setMessage(getMessage(err));
+    });
+  };
   const shortcutLabel = shortcuts.find((item) => item.id === shortcut)?.keys_label ?? "Left Alt + Left Shift";
 
   return <main className="onboard-shell">
@@ -116,7 +143,13 @@ export default function SplashWindow() {
         <label htmlFor="setup-shortcut">Shortcut</label>
         <select id="setup-shortcut" value={shortcut} disabled={busy || trying} onChange={(e) => selectShortcut(mode, Number(e.target.value))}>{shortcuts.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
         <div className="onboard-controls" role="group" aria-label="Shortcut behavior">{(["hold", "toggle"] as const).map((value) => <button key={value} aria-pressed={value === mode} disabled={busy || trying} onClick={() => selectShortcut(value, shortcut)}>{value === "hold" ? "Hold to talk" : "Press to toggle"}</button>)}</div>
-        <p>{mode === "hold" ? "Hold" : "Press"} <kbd>{shortcutLabel}</kbd>, say “This is my first Spitit dictation,” then {mode === "hold" ? "release the shortcut" : "press it again"}.</p>
+        <p>{mode === "hold" ? "Hold" : "Press"} <kbd>{shortcutLabel}</kbd>, say “This is my first Spitit dictation,” then {mode === "hold" ? "release the shortcut" : "press it again"}. Or record without a shortcut:</p>
+        <div className="onboard-controls">
+          <button type="button" disabled={busy || (trying && practice !== "button")} onClick={() => recordTest(practice !== "button")}>
+            {practice === "button" ? "Stop & transcribe" : "Record test"}
+          </button>
+          <span role="status">{practice === "starting" ? "Opening microphone…" : practice === "processing" ? "Transcribing…" : trying ? "Listening…" : preview ? "Practice complete" : "Ready"}</span>
+        </div>
         <label htmlFor="setup-preview">Practice result</label>
         <textarea id="setup-preview" ref={sample} readOnly value={preview} placeholder={trying ? "Waiting for your practice result…" : "Your words will appear here."} />
         <small>This preview goes through Groq, but doesn’t paste into another app, change your clipboard, or save local history.</small>

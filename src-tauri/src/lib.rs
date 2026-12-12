@@ -14,7 +14,7 @@ mod transcriber;
 use app_tracker::{fallback_app_info, AppInfo, AppTracker};
 use paster::PasteTarget;
 use db::{DashboardStats, DbManager, HistoryRecord};
-use hotkey::{ActivationMode, HotkeyEvent, HotkeyManager, ValidationResult};
+use hotkey::{ActivationMode, CaptureOrigin, HotkeyEvent, HotkeyManager, ValidationResult};
 use recorder::{list_input_devices, AudioDeviceInfo, AudioRecorder};
 use serde::Serialize;
 use settings::UserSettings;
@@ -288,6 +288,22 @@ fn require_onboarding(window: &tauri::WebviewWindow) -> Result<(), String> {
 fn onboarding_mic_access(window: tauri::WebviewWindow) -> Result<(), String> {
     require_onboarding(&window)?;
     recorder::check_windows_mic_privacy()
+}
+
+#[tauri::command]
+fn onboarding_recording(window: tauri::WebviewWindow, state: tauri::State<AppState>, record: bool) -> Result<(), String> {
+    require_onboarding(&window)?;
+    if record {
+        if state.api_key.lock().unwrap().is_empty() { return Err("Add a Groq key before trying dictation.".into()); }
+        if !window.is_visible().unwrap_or(false) { return Err("Open the setup guide to start practice.".into()); }
+        if state.hotkey_mgr.start_practice() { Ok(()) }
+        else { Err("Another recording is active. Finish it, then try again.".into()) }
+    } else if state.hotkey_mgr.stop_practice() { Ok(()) }
+    else { Err("There is no button-started practice recording to stop.".into()) }
+}
+
+fn emit_onboarding_state(app: &tauri::AppHandle, preview: bool, event: &str) {
+    if preview { let _ = app.emit_to("splash", "onboarding_capture_state", event); }
 }
 
 #[tauri::command]
@@ -672,7 +688,6 @@ const ALLOWED_DESTINATIONS: &[&str] = &[
     "ms-settings:sound", "ms-settings:clipboard", "ms-settings:privacy-microphone",
     "https://console.groq.com/keys",
     "https://github.com/VIKAS-REREAL/Spitit/blob/main/PRIVACY.md",
-    "https://vikas-rereal.github.io/Spitit/",
 ];
 
 #[tauri::command]
@@ -1067,6 +1082,11 @@ async fn process_dictation(app: tauri::AppHandle, mut dictation: Dictation, retr
                 let _ = app.emit("play_done_sound", ());
             }
         }
+        Err(error) if dictation.onboarding_preview => {
+            let event = format!("error:{}", error.code);
+            emit_onboarding_state(&app, true, &event);
+            let _ = app.emit_to("pill", "recording_state", event);
+        }
         Err(TranscriptionError {
             code: "ERR_NO_SPEECH",
             ..
@@ -1331,10 +1351,16 @@ pub fn run() {
                 while let Ok(event) = rx.recv() {
                     let app_state = handle_worker.state::<AppState>();
                     match event {
-                        HotkeyEvent::StartCandidate(paste_target) => {
-                            let foreground = unsafe { GetForegroundWindow() }.0 as isize;
-                            let onboarding_preview = handle_worker.get_webview_window("splash")
-                                .and_then(|win| win.hwnd().ok()).is_some_and(|raw| raw.0 as isize == foreground);
+                        HotkeyEvent::StartCandidate(origin) => {
+                            let (paste_target, onboarding_preview, button_practice) = match origin {
+                                CaptureOrigin::PracticeButton => (None, true, true),
+                                CaptureOrigin::Shortcut { foreground, target } => {
+                                    // Use the identity at the key press, not a later foreground query.
+                                    let in_setup = foreground != 0 && handle_worker.get_webview_window("splash")
+                                        .and_then(|win| win.hwnd().ok()).is_some_and(|raw| raw.0 as isize == foreground);
+                                    (if in_setup { None } else { target }, in_setup, false)
+                                }
+                            };
                             place_pill_for_session(&handle_worker, paste_target);
                             // Do not overwrite the recoverable clip or hit the provider again
                             // while its Retry-After window is still active.
@@ -1346,6 +1372,7 @@ pub fn run() {
                                 .filter(|failed| failed.wait_seconds() > 0)
                                 .map(FailedDictation::pill_event);
                             if let Some(event) = cooldown_event {
+                                emit_onboarding_state(&handle_worker, onboarding_preview, "error:ERR_RATE_LIMIT");
                                 show_pill(&handle_worker);
                                 let _ = handle_worker.emit("recording_state", event);
                                 app_state.hotkey_mgr.start_failed();
@@ -1361,10 +1388,11 @@ pub fn run() {
                                         .and_then(|t| tracker_worker.resolve_app_for_hwnd_checked(t.window()))
                                         .unwrap_or_else(fallback_app_info);
                                     let _ = handle_worker.emit("dictation_target", &target);
-                                    captured_app = Some((target, paste_target, prefs.language, onboarding_preview));
+                                    captured_app = Some((target, paste_target, prefs.language, onboarding_preview, button_practice));
                                 }
                                 Err(e) => {
                                     captured_app = None;
+                                    emit_onboarding_state(&handle_worker, onboarding_preview, &format!("error:{e}"));
                                     show_pill(&handle_worker);
                                     let _ =
                                         handle_worker.emit("recording_state", format!("error:{e}"));
@@ -1373,15 +1401,17 @@ pub fn run() {
                             }
                         }
                         HotkeyEvent::StartConfirmed => {
-                            if captured_app.is_some() {
+                            if let Some((_, _, _, preview, button)) = captured_app.as_ref() {
+                                emit_onboarding_state(&handle_worker, *preview, if *button { "recording:button" } else { "recording:shortcut" });
                                 show_pill(&handle_worker);
                                 let _ = handle_worker.emit("recording_state", "recording");
                                 let _ = handle_worker.emit("play_start_sound", ());
                             }
                         }
                         HotkeyEvent::TapIgnored | HotkeyEvent::Cancel => {
-                            if captured_app.take().is_some() {
+                            if let Some((_, _, _, preview, _)) = captured_app.take() {
                                 app_state.recorder.cancel();
+                                emit_onboarding_state(&handle_worker, preview, if event == HotkeyEvent::Cancel { "cancelled" } else { "short_tap" });
                                 if event == HotkeyEvent::Cancel {
                                     let _ = handle_worker.emit("recording_state", "cancelled");
                                 }
@@ -1389,16 +1419,18 @@ pub fn run() {
                             app_state.hotkey_mgr.finish();
                         }
                         HotkeyEvent::Stop => {
-                            let Some((target, paste_target, language, onboarding_preview)) = captured_app.take() else {
+                            let Some((target, paste_target, language, onboarding_preview, _)) = captured_app.take() else {
                                 app_state.hotkey_mgr.finish();
                                 continue;
                             };
+                            emit_onboarding_state(&handle_worker, onboarding_preview, "processing");
                             let _ = handle_worker.emit("recording_state", "processing");
                             let wav = match app_state.recorder.stop() {
                                 Ok(Some(wav)) => wav,
                                 result => {
                                     let error =
                                         result.err().unwrap_or_else(|| "ERR_NO_SPEECH".into());
+                                    emit_onboarding_state(&handle_worker, onboarding_preview, &format!("error:{error}"));
                                     let _ = handle_worker
                                         .emit("recording_state", format!("error:{error}"));
                                     app_state.hotkey_mgr.finish();
@@ -1406,7 +1438,7 @@ pub fn run() {
                                 }
                             };
                             // A newly submitted clip replaces the single recovery slot.
-                            app_state.failed_dictation.lock().unwrap().take();
+                            if !onboarding_preview { app_state.failed_dictation.lock().unwrap().take(); }
                             let dictation = Dictation {
                                 input: DictationInput::Audio(wav),
                                 language,
@@ -1461,6 +1493,7 @@ pub fn run() {
             open_onboarding,
             finish_onboarding,
             onboarding_mic_access,
+            onboarding_recording,
             save_onboarding_options,
             minimize_window,
             toggle_maximize_window,

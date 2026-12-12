@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
+    CallNextHookEx, GetForegroundWindow, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
     MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
@@ -53,9 +53,22 @@ pub enum EngineState {
     Processing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureOrigin {
+    Shortcut { foreground: isize, target: Option<PasteTarget> },
+    PracticeButton,
+}
+
+impl CaptureOrigin {
+    fn shortcut() -> Self {
+        let hwnd = unsafe { GetForegroundWindow() };
+        Self::Shortcut { foreground: hwnd.0 as isize, target: PasteTarget::from_foreground(hwnd) }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HotkeyEvent {
-    StartCandidate(Option<PasteTarget>),
+    StartCandidate(CaptureOrigin),
     StartConfirmed,
     Stop,
     Cancel,
@@ -201,6 +214,7 @@ pub struct HookSharedState {
     pub candidate_seq: u64,
     pub min_hold_time: Duration,
     pending_config: Option<(ActivationMode, u8, Duration)>,
+    button_practice: bool,
     pub event_tx: Sender<HotkeyEvent>,
 }
 
@@ -227,6 +241,7 @@ impl HotkeyManager {
             candidate_seq: 0,
             min_hold_time: Duration::from_millis(min_hold_ms.into()),
             pending_config: None,
+            button_practice: false,
             event_tx,
         });
         (Self, rx)
@@ -263,6 +278,18 @@ impl HotkeyManager {
             .is_some_and(cancel_active)
     }
 
+    pub(crate) fn start_practice(&self) -> bool {
+        HOOK_STATE.lock().unwrap().as_mut().is_some_and(begin_practice)
+    }
+
+    pub(crate) fn stop_practice(&self) -> bool {
+        HOOK_STATE.lock().unwrap().as_mut().is_some_and(|s| {
+            if !s.button_practice || s.engine_state != EngineState::Recording { return false; }
+            stop_recording(s);
+            true
+        })
+    }
+
     pub fn request_retry(&self) {
         if let Some(s) = HOOK_STATE.lock().unwrap().as_mut() {
             if s.engine_state == EngineState::Idle {
@@ -287,8 +314,17 @@ impl HotkeyManager {
     }
 }
 
+fn begin_practice(s: &mut HookSharedState) -> bool {
+    if s.engine_state != EngineState::Idle { return false; }
+    s.button_practice = true;
+    let _ = s.event_tx.send(HotkeyEvent::StartCandidate(CaptureOrigin::PracticeButton));
+    confirm_candidate(s);
+    true
+}
+
 fn finish_session(s: &mut HookSharedState) {
     s.engine_state = EngineState::Idle;
+    s.button_practice = false;
     s.candidate_start = None;
     s.candidate_seq = s.candidate_seq.wrapping_add(1);
     if let Some(config) = s.pending_config.take() {
@@ -321,7 +357,7 @@ fn cancel_active(s: &mut HookSharedState) -> bool {
 }
 
 fn release_hold(s: &mut HookSharedState) {
-    if s.mode != ActivationMode::Hold {
+    if s.button_practice || s.mode != ActivationMode::Hold {
         return;
     }
     if s.engine_state == EngineState::CandidateHold {
@@ -443,7 +479,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
             if let Ok(mut lock) = HOOK_STATE.lock() {
                 if let Some(state) = lock.as_mut() {
-                    handle_raw_key_event(state, vk, is_down, is_up, PasteTarget::capture);
+                    handle_raw_key_event(state, vk, is_down, is_up, CaptureOrigin::shortcut);
                 }
             }
         }
@@ -457,7 +493,7 @@ fn handle_raw_key_event(
     vk: u32,
     is_down: bool,
     is_up: bool,
-    capture_target: impl FnOnce() -> Option<PasteTarget>,
+    capture_target: impl FnOnce() -> CaptureOrigin,
 ) {
     let was_active = matches_preset(state.preset_id, &state.pressed_keys);
     if is_up {
@@ -495,7 +531,7 @@ fn handle_raw_key_event(
             let _ = state.event_tx.send(HotkeyEvent::StartCandidate(capture_target()));
             confirm_candidate(state);
         }
-        (ActivationMode::Toggle, EngineState::Recording) => stop_recording(state),
+        (ActivationMode::Toggle, EngineState::Recording) if !state.button_practice => stop_recording(state),
         _ => {}
     }
 }
@@ -503,6 +539,23 @@ fn handle_raw_key_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_target() -> CaptureOrigin { CaptureOrigin::Shortcut { foreground: 0, target: None } }
+
+    #[test]
+    fn practice_works_in_hold_mode_without_a_held_key() {
+        let (mut s, rx) = state(ActivationMode::Hold, EngineState::Idle);
+        assert!(begin_practice(&mut s));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartCandidate(CaptureOrigin::PracticeButton)));
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartConfirmed));
+        release_hold(&mut s);
+        assert!(rx.try_recv().is_err());
+        assert!(!begin_practice(&mut s));
+        stop_recording(&mut s);
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Stop));
+        finish_session(&mut s);
+        assert!(!s.button_practice);
+    }
 
     fn state(
         mode: ActivationMode,
@@ -519,6 +572,7 @@ mod tests {
                 candidate_seq: 0,
                 min_hold_time: Duration::from_millis(250),
                 pending_config: None,
+            button_practice: false,
                 event_tx,
             },
             rx,
@@ -528,8 +582,8 @@ mod tests {
     #[test]
     fn escape_is_left_to_the_foreground_app() {
         let (mut s, rx) = state(ActivationMode::Toggle, EngineState::Recording);
-        handle_raw_key_event(&mut s, 0x1b, true, false, || None);
-        handle_raw_key_event(&mut s, 0x1b, false, true, || None);
+        handle_raw_key_event(&mut s, 0x1b, true, false, no_target);
+        handle_raw_key_event(&mut s, 0x1b, false, true, no_target);
         assert_eq!(s.engine_state, EngineState::Recording);
         assert!(rx.try_recv().is_err());
         assert!(cancel_active(&mut s));
@@ -545,7 +599,7 @@ mod tests {
             if watchdog {
                 release_hold(&mut s);
             } else {
-                handle_raw_key_event(&mut s, VK_RMENU, false, true, || None);
+                handle_raw_key_event(&mut s, VK_RMENU, false, true, no_target);
             }
             assert_eq!(rx.try_recv(), Ok(HotkeyEvent::TapIgnored));
             assert!(rx.try_recv().is_err());
@@ -569,8 +623,8 @@ mod tests {
         stop_recording(&mut s);
         assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Stop));
         finish_session(&mut s);
-        handle_raw_key_event(&mut s, VK_RMENU, true, false, || None); // repeat while still down
-        handle_raw_key_event(&mut s, VK_RMENU, false, true, || None);
+        handle_raw_key_event(&mut s, VK_RMENU, true, false, no_target); // repeat while still down
+        handle_raw_key_event(&mut s, VK_RMENU, false, true, no_target);
         assert_eq!(s.engine_state, EngineState::Idle);
         assert!(rx.try_recv().is_err());
     }
@@ -579,13 +633,14 @@ mod tests {
     fn toggle_requires_a_fresh_chord_not_auto_repeat_or_release() {
         let (mut s, rx) = state(ActivationMode::Toggle, EngineState::Idle);
         let target = PasteTarget { hwnd: 123, pid: 456 };
-        handle_raw_key_event(&mut s, VK_RMENU, true, false, || Some(target));
-        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartCandidate(Some(target))));
+        let origin = CaptureOrigin::Shortcut { foreground: 123, target: Some(target) };
+        handle_raw_key_event(&mut s, VK_RMENU, true, false, || origin);
+        assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartCandidate(origin)));
         assert_eq!(rx.try_recv(), Ok(HotkeyEvent::StartConfirmed));
-        handle_raw_key_event(&mut s, VK_RMENU, true, false, || None);
-        handle_raw_key_event(&mut s, VK_RMENU, false, true, || None);
+        handle_raw_key_event(&mut s, VK_RMENU, true, false, no_target);
+        handle_raw_key_event(&mut s, VK_RMENU, false, true, no_target);
         assert!(rx.try_recv().is_err());
-        handle_raw_key_event(&mut s, VK_RMENU, true, false, || None);
+        handle_raw_key_event(&mut s, VK_RMENU, true, false, no_target);
         assert_eq!(rx.try_recv(), Ok(HotkeyEvent::Stop));
     }
 

@@ -1,4 +1,4 @@
-import { GROQ_KEYS_URL, PRIVACY_URL, WEBSITE_URL } from "./projectLinks";
+import { GROQ_KEYS_URL, PRIVACY_URL } from "./projectLinks";
 import { version as appVersion } from "../package.json";
 import { DICTATION_PRESETS, presetName } from "./dictationPresets";
 import React, { useState, useEffect, useRef } from "react";
@@ -1365,7 +1365,6 @@ export default function App() {
                 <p>Configure startup behavior, auto-paste, and microphone devices.</p>
                 <div className="win-card-actions">
                   <button className="win-btn-secondary small" onClick={() => openWindowsSettings(PRIVACY_URL)}>Privacy policy</button>
-                  <button className="win-btn-secondary small" onClick={() => openWindowsSettings(WEBSITE_URL)}>Project website</button>
                   <button className="win-btn-secondary small" onClick={() => invoke("open_onboarding").catch(() => {})}>Setup guide</button>
                 </div>
               </div>

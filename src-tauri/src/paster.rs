@@ -30,9 +30,8 @@ pub(crate) struct PasteTarget {
 }
 
 impl PasteTarget {
-    pub(crate) fn capture() -> Option<Self> {
+    pub(crate) fn from_foreground(hwnd: HWND) -> Option<Self> {
         unsafe {
-            let hwnd = GetForegroundWindow();
             if hwnd.0.is_null() || hwnd == GetShellWindow() {
                 return None;
             }

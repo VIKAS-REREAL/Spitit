@@ -103,6 +103,13 @@ async function verifyOnboarding() {
     assert.ok(t.calls.some(([c,a]) => c === 'save_onboarding_options' && a.microphone === 'System default'));
     await t.click('Press to toggle');
     assert.ok(t.calls.some(([c,a]) => c === 'save_onboarding_options' && a.mode === 'toggle'));
+    await t.click('Record test');
+    assert.ok(t.calls.some(([c,a]) => c === 'onboarding_recording' && a.record));
+    t.emit('onboarding_capture_state', 'recording:button'); await settle();
+    await t.click('Stop & transcribe');
+    assert.ok(t.calls.some(([c,a]) => c === 'onboarding_recording' && !a.record));
+    t.emit('onboarding_capture_state', 'processing'); await settle();
+    assert.match(d.body.textContent, /Transcribing/);
     t.emit('onboarding_transcript', 'First dictation preview'); await settle();
     assert.equal(d.querySelector('textarea').value, 'First dictation preview');
     await t.click('Open Spitit');
