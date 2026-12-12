@@ -16,3 +16,5 @@
 6. Open the custom tray menu and inspect clipping, edges and hover states at 100%/150% scaling. Click app website and privacy links. App uses the real GitHub Pages project URL and the existing GitHub privacy document, not a custom domain.
 
 Automated builds and DOM mocks cannot verify native Windows input, monitor geometry, cursor, or Groq account behavior. No previous public release is overwritten by this test build.
+
+Automated UI smoke (Bash): `npm run build && npm install --prefix /tmp/spitit-qa jsdom@26 && NODE_PATH=/tmp/spitit-qa/node_modules node docs/qa/pill-onboarding-smoke.cjs`. Covers drag-vs-cancel routing, centered SVG markup, microphone actions, dropdown gating, click-away grace and held-click behavior, manual dismissal, and the setup wizard’s mocked practice result.
