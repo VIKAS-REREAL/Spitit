@@ -52,7 +52,7 @@ async function main(){
  assert.equal(row.querySelector('input').checked,false);
  assert.ok(!text().includes('Always Copy'));
  await click('Privacy policy');
- assert.ok(calls.some(([c,a])=>c==='open_windows_settings'&&a.uri==='https://spitit.in/privacy.html'));
+ assert.ok(calls.some(([c,a])=>c==='open_windows_settings'&&a.uri==='https://github.com/VIKAS-REREAL/Spitit/blob/main/PRIVACY.md'));
  console.log('Dashboard smoke passed: no key readback, saved-key test, rejected and successful replacement, deletion, disabled MSIX startup and privacy route');
 }
 main().catch(e=>{console.error(e); process.exitCode=1;}).finally(()=>w.close());

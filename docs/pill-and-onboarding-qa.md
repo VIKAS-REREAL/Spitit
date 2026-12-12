@@ -1,0 +1,18 @@
+# Pill and first-run QA
+
+## What we borrowed, and what we did not
+
+- [Raycast Dictation](https://manual.raycast.com/ai/dictation) separates permission, input and shortcut setup. Spitit uses a short sequence, with specific Windows privacy controls rather than macOS permissions.
+- [Wispr Flow’s first dictation](https://docs.wisprflow.ai/articles/6409258247-starting-your-first-dictation) ends with a real sample. Spitit uses its actual hotkey and Groq pipeline in the setup window with a preview-only destination; it never fakes a successful recording. There is an explicit skip, no new account beyond the Groq key, and no microphone activation merely for viewing setup.
+- “R-Tech” could not be matched confidently to a particular product. The implemented flow is not a claim about that product.
+
+## Windows release-candidate checks
+
+1. On a new Windows profile, launch once. Use **Set up later** and relaunch: the wizard should not repeat. Reopen from **System → Setup guide**. Verify an upgraded profile with existing preferences starts normally. On another clean profile verify wrong/rejected key, a valid test key, privacy settings, input refresh, Hold and Toggle, and a successful practice transcript. Practice should not replace the clipboard or add history/stats.
+2. Start a recording in Notepad. Hover: the cancel area expands, the SVG X is centered and shows a hand cursor. Drag the capsule from its body; the original editor stays active. Clicking only the X cancels without uploading, and the control never starts a drag.
+3. Turn off **Microphone access** in Windows Privacy settings. The expanded pill should name the problem and offer **Open settings**, with no preset menu. Click X: the compact ghost should not remain. Turn the mic back on; the next recording should work. Repeat for the desktop apps switch. Open a conversion-related error and check the custom preset selector applies only to the next new recording, not Retry.
+4. On an error, do nothing for a few seconds: it stays open. Click outside once within 1.8 s: it stays open. A new click outside after 1.8 s hides it without taking focus or explicitly discarding the recoverable clip. An inside click must not dismiss it. The observer is active only while the error is displayed and does not consume clicks.
+5. Use two monitors, including a different DPI or a display to the left of primary. Dictate on each; the pill should appear on the starting app’s display. Drag it to a distinct location on each monitor, then start another dictation and check its saved position. Unplug/reconnect a monitor and check that the pill remains on-screen. Long recording should show the final countdown where the session started.
+6. Open the custom tray menu and inspect clipping, edges and hover states at 100%/150% scaling. Click app website and privacy links. App uses the real GitHub Pages project URL and the existing GitHub privacy document, not a custom domain.
+
+Automated builds and DOM mocks cannot verify native Windows input, monitor geometry, cursor, or Groq account behavior. No previous public release is overwritten by this test build.

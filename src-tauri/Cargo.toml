@@ -5,7 +5,7 @@ description = "Hold it, press it, spit it. High-speed voice dictation designed f
 authors = ["Vikas Nath - REREAL"]
 license = "MIT"
 repository = "https://github.com/VIKAS-REREAL/Spitit"
-homepage = "https://spitit.in"
+homepage = "https://vikas-rereal.github.io/Spitit/"
 edition = "2021"
 
 [lib]

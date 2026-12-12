@@ -8,7 +8,7 @@
     "type": "git",
     "url": "https://github.com/VIKAS-REREAL/Spitit.git"
   },
-  "homepage": "https://spitit.in",
+  "homepage": "https://vikas-rereal.github.io/Spitit/",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -1,7 +1,12 @@
 import React, { useState, useEffect } from "react";
+import { QUICK_PRESETS, presetName } from "../dictationPresets";
 import "./Pill.css";
 
-export type PillState = "recording" | "silent" | "processing" | "done" | "error" | "cancelled";
+function Cross() {
+  return <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="m3 3 6 6M9 3 3 9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>;
+}
+
+export type PillState = "hidden" | "recording" | "silent" | "processing" | "done" | "error" | "cancelled";
 
 interface PillProps {
   state: PillState;
@@ -47,6 +52,8 @@ export const Pill: React.FC<PillProps> = ({
   onDismiss,
 }) => {
   const [durationSec, setDurationSec] = useState(0);
+  const [presetOpen, setPresetOpen] = useState(false);
+  useEffect(() => { setPresetOpen(false); }, [state, errorMessage]);
 
   // Live timer during recording
   useEffect(() => {
@@ -94,9 +101,8 @@ export const Pill: React.FC<PillProps> = ({
     >
       <div
         className={`pill-capsule ${state} ${beamClass}`}
-        data-tauri-drag-region={state === "done" ? "true" : undefined}
         onMouseDown={(e) => {
-          if (state === "done" && !(e.target as Element).closest("button")) onMouseDownDrag?.(e);
+          if ((state === "recording" || state === "done") && !(e.target as Element).closest("button")) onMouseDownDrag?.(e);
         }}
       >
         {/* Rotating Light Beam Container (Section 4.1) */}
@@ -125,7 +131,7 @@ export const Pill: React.FC<PillProps> = ({
             </span>
             <div className="pill-cancel-slot">
               <button type="button" className="pill-cancel-button" onClick={onCancel}
-                title="Cancel without sending audio" aria-label="Cancel recording">×</button>
+                title="Cancel without sending audio" aria-label="Cancel recording"><Cross /></button>
             </div>
           </div>
         )}
@@ -180,7 +186,7 @@ export const Pill: React.FC<PillProps> = ({
             <div className="pill-error-header">
               <strong>{errorMessage}</strong>
               <button type="button" className="pill-dismiss" onClick={onDismiss}
-                title="Close and discard any saved clip" aria-label="Dismiss error">×</button>
+                title="Close and discard any saved clip" aria-label="Dismiss error"><Cross /></button>
             </div>
             <p>{errorDetail}</p>
             <div className="pill-error-actions">
@@ -191,14 +197,17 @@ export const Pill: React.FC<PillProps> = ({
               )}
               {onCopyRaw && <button type="button" onClick={onCopyRaw}>Copy raw</button>}
               {onClickError && <button type="button" onClick={onClickError}>Open settings</button>}
-              {onPreset && <select aria-label="Preset for next recording" value={nextPreset ?? ""}
-                onChange={(e) => onPreset(e.target.value)}>
-                {!['en', 'en_formatted', 'hinglish'].includes(nextPreset ?? '') && <option value={nextPreset ?? ""}>Current preset</option>}
-                <option value="en">English · Raw</option>
-                <option value="en_formatted">English · Formatted</option>
-                <option value="hinglish">Hinglish</option>
-              </select>}
+              {onPreset && <button type="button" className="pill-preset-toggle" aria-expanded={presetOpen}
+                onClick={() => setPresetOpen(!presetOpen)}>Next preset <span aria-hidden="true">⌄</span></button>}
+
             </div>
+            {onPreset && presetOpen && <div className="pill-preset-list" role="group" aria-label={`Preset for next dictation. Current: ${presetName(nextPreset ?? "en")}`}>
+              {QUICK_PRESETS.map((preset) => <button type="button" key={preset.id}
+                aria-pressed={preset.id === nextPreset} onClick={() => { onPreset(preset.id); setPresetOpen(false); }}>
+                {preset.name}
+              </button>)}
+            </div>}
+
           </div>
         )}
 

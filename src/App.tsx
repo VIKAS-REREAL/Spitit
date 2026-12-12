@@ -1,3 +1,4 @@
+import { GROQ_KEYS_URL, PRIVACY_URL, WEBSITE_URL } from "./projectLinks";
 import { version as appVersion } from "../package.json";
 import { DICTATION_PRESETS, presetName } from "./dictationPresets";
 import React, { useState, useEffect, useRef } from "react";
@@ -238,6 +239,11 @@ export default function App() {
       setSettings(payload);
     });
 
+    const unlistenKey = listen<boolean>("api_key_changed", ({ payload }) => {
+      setHasKey(payload);
+      setKeyStatusType(payload ? "success" : "idle");
+      setKeyStatus(payload ? "A Groq key is saved. Test Connection to verify it." : "No Groq key is saved.");
+    });
     const unlistenTab = listen<NavTab>("navigate_tab", (event) => {
       if (event.payload) {
         setActiveTab(event.payload);
@@ -250,6 +256,7 @@ export default function App() {
       unlistenMeta.then((f) => f());
       unlistenSettings.then((f) => f());
       unlistenTab.then((f) => f());
+      unlistenKey.then((f) => f());
     };
   }, []);
 
@@ -1048,7 +1055,7 @@ export default function App() {
                   <button
                     type="button"
                     className="win-btn-secondary small"
-                    onClick={() => openWindowsSettings("https://console.groq.com/keys")}
+                    onClick={() => openWindowsSettings(GROQ_KEYS_URL)}
                     style={{ whiteSpace: "nowrap", alignSelf: "center" }}
                   >
                     Open console.groq.com ↗
@@ -1356,7 +1363,11 @@ export default function App() {
               <div className="win-pane-header">
                 <h2>System & Integrations</h2>
                 <p>Configure startup behavior, auto-paste, and microphone devices.</p>
-                <button className="win-btn-secondary small" onClick={() => openWindowsSettings("https://spitit.in/privacy.html")}>Privacy policy</button>
+                <div className="win-card-actions">
+                  <button className="win-btn-secondary small" onClick={() => openWindowsSettings(PRIVACY_URL)}>Privacy policy</button>
+                  <button className="win-btn-secondary small" onClick={() => openWindowsSettings(WEBSITE_URL)}>Project website</button>
+                  <button className="win-btn-secondary small" onClick={() => invoke("open_onboarding").catch(() => {})}>Setup guide</button>
+                </div>
               </div>
 
               <div className="win-card">

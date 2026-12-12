@@ -2,7 +2,7 @@
 
 **Last Updated:** October 12, 2026
 
-These Terms of Use govern your use of the Spitit open-source desktop software and website (`https://spitit.in`).
+These Terms of Use govern your use of the Spitit open-source desktop software and website (`https://vikas-rereal.github.io/Spitit/`).
 
 ---
 

@@ -24,10 +24,7 @@
   background: rgba(13, 13, 16, 0.97);
   border: 1px solid rgba(255, 255, 255, 0.09);
   border-radius: 13px;
-  box-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.04),
-    0 8px 32px rgba(0, 0, 0, 0.72),
-    0 2px 8px rgba(0, 0, 0, 0.48);
+  box-shadow: none;
   padding: 6px;
   display: flex;
   flex-direction: column;
@@ -66,7 +63,7 @@
   height: 9px;
   border-radius: 50%;
   background: #FFD505;
-  box-shadow: 0 0 10px rgba(255, 213, 5, 0.55);
+  box-shadow: none;
   flex-shrink: 0;
 }
 
@@ -96,7 +93,7 @@
   height: 5px;
   border-radius: 50%;
   background: #34c759;
-  box-shadow: 0 0 5px #34c759;
+  box-shadow: none;
   flex-shrink: 0;
   animation: tp-pulse 2s ease-in-out infinite;
 }

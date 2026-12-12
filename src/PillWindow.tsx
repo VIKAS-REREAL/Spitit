@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
-import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { shouldDismissError } from "./pillDismissal";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { Pill, PillState } from "./components/Pill";
@@ -18,7 +18,7 @@ interface UserSettings {
 }
 
 export default function PillWindow() {
-  const [state, setState] = useState<PillState>("silent");
+  const [state, setState] = useState<PillState>("hidden");
   const [micBands, setMicBands] = useState<number[]>([]);
   const [copiedOnly, setCopiedOnly] = useState(false);
   const [retryAt, setRetryAt] = useState<number | null>(null);
@@ -30,6 +30,8 @@ export default function PillWindow() {
   const [errorDetail, setErrorDetail] = useState("");
   const [hasRaw, setHasRaw] = useState(false);
   const [nextPreset, setNextPreset] = useState("en");
+  const [errorRevision, setErrorRevision] = useState(0);
+  const [errorCode, setErrorCode] = useState("");
   const [errorType, setErrorType] = useState<string>("");
   const [edgeAnimEnabled, setEdgeAnimEnabled] = useState<boolean>(true);
   const [activeApp, setActiveApp] = useState<ForegroundApp>({
@@ -51,9 +53,42 @@ export default function PillWindow() {
     return () => clearInterval(timer);
   }, [retryAt]);
 
+  const clearView = () => {
+    clearTimeout(hideTimer.current);
+    setState("hidden");
+    setRetryAt(null);
+    setCountdownRemaining(null);
+    setHasRaw(false);
+    setErrorMessage("");
+    setErrorDetail("");
+    setErrorType("");
+    setErrorCode("");
+  };
+
   useEffect(() => {
-    invoke("set_pill_layout", { expanded: state === "error", passThrough: state === "processing" }).catch(() => {});
-  }, [state]);
+    if (state === "hidden") return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let previousButtons: number | null = null;
+    const shownAt = performance.now();
+    const sample = async () => {
+      try {
+        const [buttons, outside] = await invoke<[number, boolean]>("pill_pointer");
+        if (stopped) return;
+        if (shouldDismissError(previousButtons, buttons, outside, performance.now() - shownAt)) {
+          // Outside dismissal just hides the card; it doesn't discard a retryable clip.
+          await invoke("hide_pill_window");
+          if (!stopped) clearView();
+          return;
+        }
+        previousButtons = buttons;
+      } catch { return; }
+      if (!stopped) timer = setTimeout(sample, 32);
+    };
+    invoke("set_pill_layout", { expanded: state === "error", passThrough: state === "processing" })
+      .then(() => { if (!stopped && state === "error") void sample(); }).catch(() => {});
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [state, errorRevision]);
 
   // Load initial settings
   useEffect(() => {
@@ -125,7 +160,10 @@ export default function PillWindow() {
 
     const scheduleHide = (ms: number) => {
       clearTimeout(hideTimer.current);
-      hideTimer.current = setTimeout(() => invoke("hide_pill_window").catch(() => {}), ms);
+      hideTimer.current = setTimeout(() => {
+        clearView();
+        invoke("hide_pill_window").catch(() => {});
+      }, ms);
     };
 
     const unlistenState = listen<string>("recording_state", ({ payload: s }) => {
@@ -146,6 +184,8 @@ export default function PillWindow() {
         const code = raw.split(":", 1)[0];
         const details = raw.includes(":") ? raw.slice(raw.indexOf(":") + 1).trim() : "";
         const messages: Record<string, [string, string, string?]> = {
+          ERR_MIC_PRIVACY_GLOBAL: ["Microphone access is off", "Turn on Microphone access in Windows Privacy settings, then try your shortcut again.", "privacy"],
+          ERR_MIC_PRIVACY_APPS: ["Desktop microphone access is off", "Allow desktop apps to access your microphone in Windows Privacy settings.", "privacy"],
           ERR_MIC_PRIVACY: ["Microphone blocked", "Allow desktop apps to use the microphone in Windows Settings.", "privacy"],
           ERR_PERMISSION_DENIED: ["Microphone unavailable", "Windows could not open this microphone. Check access and try again.", "privacy"],
           ERR_NO_DEVICE: ["No microphone found", "Connect a microphone or select an available input.", "sound_settings"],
@@ -165,6 +205,8 @@ export default function PillWindow() {
         };
         const [title, message, action] = messages[code] ?? [retryInfo ? "Groq request failed" : "Dictation error", details || raw];
         setState("error");
+        setErrorCode(code);
+        setErrorRevision((n) => n + 1);
         setErrorMessage(title);
         setErrorDetail(message);
         setErrorType(action ?? "");
@@ -207,30 +249,10 @@ export default function PillWindow() {
     };
   }, []);
 
-  // Save pill position after drag
-  const handleMouseUp = async () => {
-    try {
-      const appWindow = getCurrentWebviewWindow();
-      const pos = await appWindow.outerPosition();
-      await invoke("save_pill_position", { x: pos.x, y: pos.y });
-    } catch {}
-  };
-
-  // Section 2.2: Controlled mouse drag — native and Tauri window drag
-  const handleMouseDown = async (e: React.MouseEvent) => {
+  const handleMouseDown = (e: React.MouseEvent) => {
     if (e.button === 0) {
-      try {
-        await invoke("start_pill_drag");
-        await handleMouseUp();
-      } catch {
-        try {
-          const appWindow = getCurrentWebviewWindow();
-          await appWindow.startDragging();
-          await handleMouseUp();
-        } catch (err) {
-          console.error("Window drag error:", err);
-        }
-      }
+      e.preventDefault();
+      invoke("start_pill_drag").catch(() => {});
     }
   };
 
@@ -244,6 +266,9 @@ export default function PillWindow() {
       invoke("open_api_key_settings").catch(() => {});
     }
   };
+
+  if (state === "hidden") return null;
+  const canChangePreset = ["ERR_FORMAT", "ERR_TRANSLATE", "ERR_ROMANIZE"].includes(errorCode);
 
   return (
     <div
@@ -268,7 +293,7 @@ export default function PillWindow() {
         errorMessage={errorMessage}
         errorDetail={errorDetail}
         nextPreset={nextPreset}
-        onPreset={(language) => invoke("set_app_language", { language }).catch(() => {})}
+        onPreset={canChangePreset ? (language) => invoke("set_app_language", { language }).catch(() => {}) : undefined}
         onCancel={() => invoke("cancel_recording").catch(() => {})}
         onCopyRaw={hasRaw ? () => {
           invoke("copy_failed_raw").then(() => setErrorDetail("Raw text copied. You can still retry formatting.")).catch(() => {});
@@ -282,9 +307,9 @@ export default function PillWindow() {
         retrySeconds={retryAt === null ? null : Math.max(0, Math.ceil((retryAt - now) / 1000))}
         onRetry={() => invoke("retry_dictation").catch(() => {})}
         onDismiss={() => {
-          setRetryAt(null);
-          (retryAt === null ? Promise.resolve() : invoke("discard_failed_dictation"))
-            .then(() => invoke("hide_pill_window")).then(() => setState("silent")).catch(() => {});
+          clearView();
+          invoke("hide_pill_window").catch(() => {});
+          if (retryAt !== null) invoke("discard_failed_dictation").catch(() => {});
         }}
       />
     </div>

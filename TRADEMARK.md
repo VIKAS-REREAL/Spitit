@@ -24,7 +24,7 @@ We encourage open-source forks and community contributions. You may:
 
 - **Fork and modify the source code:** Build and run custom versions on your own machine.
 - **State factual origin:** Say that your fork or software is *"Based on Spitit"*, *"Derived from Spitit source code"*, or *"A fork of the Spitit project"*.
-- **Link back:** Include hyperlinks to the official GitHub repository (`https://github.com/VIKAS-REREAL/Spitit`) and website (`https://spitit.in`).
+- **Link back:** Include hyperlinks to the official GitHub repository (`https://github.com/VIKAS-REREAL/Spitit`) and website (`https://vikas-rereal.github.io/Spitit/`).
 - **Submit Pull Requests:** Contribute enhancements or bug fixes to the official repository.
 
 ---

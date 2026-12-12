@@ -34,6 +34,8 @@ pub struct UserSettings {
     pub pill_x: Option<i32>,
     #[serde(default)]
     pub pill_y: Option<i32>,
+    #[serde(default)]
+    pub pill_positions: Vec<(i32, i32)>,
 }
 
 fn default_hotkey_preset() -> u8 {
@@ -70,9 +72,10 @@ impl Default for UserSettings {
             quiet_voice: false,
             save_history: false,
             keep_stats: false,
-            onboarding_completed: true,
+            onboarding_completed: false,
             pill_x: None,
             pill_y: None,
+            pill_positions: Vec::new(),
         }
     }
 }

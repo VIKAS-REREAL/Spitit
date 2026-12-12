@@ -29,19 +29,20 @@ use transcriber::{DictationInput, TranscriptionError};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONULL,
     MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetSystemMetrics, GetWindowLongW, GetWindowRect, SetForegroundWindow,
+    BringWindowToTop, GetCursorPos, GetForegroundWindow, GetSystemMetrics, IsWindowVisible, GetWindowLongW, GetWindowRect, SetForegroundWindow,
     SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SM_CYSCREEN, SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SW_RESTORE, SW_SHOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
 };
 
@@ -66,7 +67,6 @@ struct AppState {
     tray_checks: Mutex<Vec<(&'static str, CheckMenuItem<Wry>)>>,
     compact_pill_pos: Mutex<Option<(i32, i32)>>,
     failed_dictation: Mutex<Option<FailedDictation>>,
-    is_autostart: bool,
 }
 
 pub fn bring_main_window_to_front(app: &tauri::AppHandle) {
@@ -263,24 +263,54 @@ pub fn show_splash_window(splash_win: &tauri::WebviewWindow) {
 }
 
 #[tauri::command]
-fn is_autostart_boot(state: tauri::State<AppState>) -> bool {
-    state.is_autostart
-}
-
-#[tauri::command]
-fn splash_open_settings(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(splash) = app.get_webview_window("splash") {
-        let _ = splash.hide();
-    }
-    bring_main_window_to_front(&app);
+fn open_onboarding(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
+    require_main(&window)?;
+    let splash = app.get_webview_window("splash").ok_or("Setup window unavailable.")?;
+    let _ = splash.emit("onboarding_opened", ());
+    show_splash_window(&splash);
     Ok(())
 }
 
 #[tauri::command]
-fn splash_continue_background(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(splash) = app.get_webview_window("splash") {
-        let _ = splash.hide();
+fn finish_onboarding(window: tauri::WebviewWindow, app: tauri::AppHandle, state: tauri::State<AppState>) -> Result<(), String> {
+    require_onboarding(&window)?;
+    save_tray_preference(&state, &app, |next| next.onboarding_completed = true)?;
+    bring_main_window_to_front(&app);
+    let _ = app.emit_to("main", "navigate_tab", "dashboard");
+    Ok(())
+}
+
+fn require_onboarding(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() == "splash" { Ok(()) } else { Err("Only available during setup.".into()) }
+}
+
+#[tauri::command]
+fn onboarding_mic_access(window: tauri::WebviewWindow) -> Result<(), String> {
+    require_onboarding(&window)?;
+    recorder::check_windows_mic_privacy()
+}
+
+#[tauri::command]
+fn save_onboarding_options(window: tauri::WebviewWindow, app: tauri::AppHandle, state: tauri::State<AppState>,
+    microphone: String, mode: String, hotkey_preset: u8) -> Result<(), String> {
+    require_onboarding(&window)?;
+    let activation = match mode.as_str() {
+        "hold" => ActivationMode::Hold,
+        "toggle" => ActivationMode::Toggle,
+        _ => return Err("Choose Hold or Toggle.".into()),
+    };
+    if hotkey_preset > 5 || microphone.is_empty() || microphone.len() > 1024 {
+        return Err("Choose an available microphone and shortcut.".into());
     }
+    let mut current = state.settings.lock().unwrap();
+    let mut next = current.clone();
+    next.microphone_device = microphone;
+    next.mode = mode;
+    next.hotkey_preset = hotkey_preset;
+    settings::save_settings(&next)?;
+    state.hotkey_mgr.configure(activation, hotkey_preset, next.minimum_hold_time_ms);
+    *current = next;
+    publish_preferences(&app, &state, &current);
     Ok(())
 }
 
@@ -317,6 +347,7 @@ fn reset_pill_position(state: tauri::State<AppState>, app: tauri::AppHandle) -> 
         let mut s = state.settings.lock().unwrap();
         s.pill_x = None;
         s.pill_y = None;
+        s.pill_positions.clear();
         let _ = settings::save_settings(&s);
     }
     if let Some(pill_win) = app.get_webview_window("pill") {
@@ -329,18 +360,83 @@ fn reset_pill_position(state: tauri::State<AppState>, app: tauri::AppHandle) -> 
     Ok(())
 }
 
-#[tauri::command]
-fn save_pill_position(state: tauri::State<AppState>, x: i32, y: i32) -> Result<(), String> {
-    let mut s = state.settings.lock().unwrap();
-    s.pill_x = Some(x);
-    s.pill_y = Some(y);
-    settings::save_settings(&s)
+fn require_pill(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() == "pill" { Ok(()) } else { Err("Only available to the dictation pill.".into()) }
 }
 
+fn pill_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect).ok()?; }
+    Some(rect)
+}
+
+fn screen_pointer() -> Option<POINT> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt).ok()?; }
+    Some(pt)
+}
+
+fn mouse_down(vk: u16) -> bool {
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+/// Sample only while the pill is displaying an error. Observe, never consume, clicks.
 #[tauri::command]
-fn start_pill_drag(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(pill_win) = app.get_webview_window("pill") {
-        let _ = pill_win.start_dragging();
+fn pill_pointer(window: tauri::WebviewWindow) -> Result<(u8, bool), String> {
+    require_pill(&window)?;
+    let hwnd = HWND(window.hwnd().map_err(|e| e.to_string())?.0 as _);
+    let buttons = u8::from(mouse_down(VK_LBUTTON.0))
+        | (u8::from(mouse_down(VK_RBUTTON.0)) << 1)
+        | (u8::from(mouse_down(VK_MBUTTON.0)) << 2);
+    let outside = match (screen_pointer(), pill_rect(hwnd)) {
+        (Some(pt), Some(r)) => pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.bottom,
+        _ => false,
+    };
+    Ok((buttons, outside))
+}
+
+/// Drag a compact pill without activating the overlay or changing the paste destination.
+#[tauri::command]
+async fn start_pill_drag(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
+    require_pill(&window)?;
+    let id = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    let Some(origin) = screen_pointer() else { return Ok(()); };
+    let Some(initial) = pill_rect(HWND(id as _)) else { return Ok(()); };
+    let primary = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } == 0 { VK_LBUTTON } else { VK_RBUTTON };
+    let state = app.state::<AppState>();
+    let started = Instant::now();
+    let mut moved = false;
+    while mouse_down(primary.0) && started.elapsed().as_secs() < 30 {
+        {
+            let hwnd = HWND(id as _);
+            if state.compact_pill_pos.lock().unwrap().is_some() || !unsafe { IsWindowVisible(hwnd).as_bool() } {
+                break;
+            }
+            if let Some(pt) = screen_pointer() {
+                let (dx, dy) = (pt.x - origin.x, pt.y - origin.y);
+                if moved || dx.abs().max(dy.abs()) >= 3 {
+                    moved |= unsafe { SetWindowPos(hwnd, HWND_TOPMOST, initial.left + dx, initial.top + dy,
+                        0, 0, SWP_NOACTIVATE | SWP_NOSIZE) }.is_ok();
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+    }
+    if moved {
+        let hwnd = HWND(id as _);
+        let anchor = state.compact_pill_pos.lock().unwrap();
+        if let Some((x, y)) = (*anchor).or_else(|| pill_rect(hwnd).map(|r| (r.left, r.top))) {
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
+            let mut settings = state.settings.lock().unwrap();
+            let mut next = settings.clone();
+            next.pill_positions.retain(|&(px, py)| unsafe {
+                MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONULL) != monitor
+            });
+            next.pill_positions.push((x, y));
+            if next.pill_positions.len() > 16 { next.pill_positions.remove(0); }
+            settings::save_settings(&next)?;
+            *settings = next;
+        }
     }
     Ok(())
 }
@@ -355,8 +451,9 @@ fn require_main(window: &tauri::WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn save_api_key(window: tauri::WebviewWindow, state: tauri::State<AppState>, api_key: String) -> Result<(), String> {
-    require_main(&window)?;
+fn save_api_key(window: tauri::WebviewWindow, app: tauri::AppHandle, state: tauri::State<AppState>, api_key: String) -> Result<(), String> {
+    if window.label() != "splash" { require_main(&window)?; }
+    else if api_key.trim().is_empty() { return Err("Enter a Groq key to save it.".into()); }
     let trimmed = api_key.trim();
     if !trimmed.is_empty() && !transcriber::valid_api_key(trimmed) {
         return Err("Enter a valid Groq key beginning with gsk_.".into());
@@ -364,12 +461,13 @@ fn save_api_key(window: tauri::WebviewWindow, state: tauri::State<AppState>, api
     let mut saved = state.api_key.lock().unwrap();
     credentials::save_api_key(trimmed)?;
     *saved = trimmed.to_owned();
+    let _ = app.emit_to("main", "api_key_changed", !trimmed.is_empty());
     Ok(())
 }
 
 #[tauri::command]
 async fn test_api_key(window: tauri::WebviewWindow, state: tauri::State<'_, AppState>, api_key: String) -> Result<String, String> {
-    require_main(&window)?;
+    if window.label() != "splash" { require_main(&window)?; }
     let key = if api_key.trim().is_empty() { state.api_key.lock().unwrap().clone() } else { api_key };
     transcriber::test_connection(&key).await
 }
@@ -383,7 +481,7 @@ fn get_all_settings(state: tauri::State<AppState>) -> UserSettings {
 fn save_all_settings(
     state: tauri::State<AppState>,
     app: tauri::AppHandle,
-    new_settings: UserSettings,
+    mut new_settings: UserSettings,
 ) -> Result<(), String> {
     let mode = match new_settings.mode.to_lowercase().as_str() {
         "toggle" => ActivationMode::Toggle,
@@ -396,6 +494,10 @@ fn save_all_settings(
     );
 
     let mut settings = state.settings.lock().unwrap();
+    new_settings.pill_positions.clone_from(&settings.pill_positions);
+    new_settings.pill_x = settings.pill_x;
+    new_settings.pill_y = settings.pill_y;
+    new_settings.onboarding_completed = settings.onboarding_completed;
     settings::save_settings(&new_settings)?;
     *settings = new_settings;
     publish_preferences(&app, &state, &settings);
@@ -568,7 +670,9 @@ fn is_clipboard_history_enabled() -> bool {
 
 const ALLOWED_DESTINATIONS: &[&str] = &[
     "ms-settings:sound", "ms-settings:clipboard", "ms-settings:privacy-microphone",
-    "https://console.groq.com/keys", "https://spitit.in/privacy.html",
+    "https://console.groq.com/keys",
+    "https://github.com/VIKAS-REREAL/Spitit/blob/main/PRIVACY.md",
+    "https://vikas-rereal.github.io/Spitit/",
 ];
 
 #[tauri::command]
@@ -780,20 +884,12 @@ fn set_pill_layout(app: tauri::AppHandle, expanded: bool, pass_through: bool) {
 
 #[tauri::command]
 fn hide_pill_window(app: tauri::AppHandle) -> Result<(), String> {
-    set_pill_layout(app.clone(), false, false);
     if let Some(win) = app.get_webview_window("pill") {
-        if let Ok(pos) = win.outer_position() {
-            if let Some(state) = app.try_state::<AppState>() {
-                if let Ok(mut s) = state.settings.lock() {
-                    if s.pill_x != Some(pos.x) || s.pill_y != Some(pos.y) {
-                        s.pill_x = Some(pos.x);
-                        s.pill_y = Some(pos.y);
-                        let _ = settings::save_settings(&s);
-                    }
-                }
-            }
-        }
-        let _ = win.hide();
+        // Match the native show path. Tauri's cached visibility can still say hidden.
+        let hwnd = HWND(win.hwnd().map_err(|e| e.to_string())?.0 as _);
+        unsafe { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE).map_err(|e| e.to_string())?; }
+        set_pill_layout(app, false, false);
     }
     Ok(())
 }
@@ -830,6 +926,7 @@ struct Dictation {
     language: String,
     target: AppInfo,
     paste_target: Option<PasteTarget>,
+    onboarding_preview: bool,
     duration: f32,
 }
 
@@ -861,6 +958,49 @@ impl FailedDictation {
     }
 }
 
+/// Start each dictation on its original window's display. Don't relocate in mid-dictation.
+fn place_pill_for_session(app: &tauri::AppHandle, target: Option<PasteTarget>) {
+    let Some(pill) = app.get_webview_window("pill") else { return; };
+    let Ok(raw) = pill.hwnd() else { return; };
+    let hwnd = HWND(raw.0 as _);
+    let state = app.state::<AppState>();
+    let mut anchor = state.compact_pill_pos.lock().unwrap();
+    *anchor = None;
+    let _ = pill.set_ignore_cursor_events(false);
+    unsafe {
+        let monitor = if let Some(target) = target {
+            MonitorFromWindow(target.window(), MONITOR_DEFAULTTONULL)
+        } else {
+            MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONULL)
+        };
+        let monitor = if monitor.0.is_null() {
+            screen_pointer().map_or_else(|| MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY),
+                |pt| MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY))
+        } else { monitor };
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() { return; }
+        let (w, h, margin) = compact_size(hwnd, monitor);
+        let cfg = state.settings.lock().unwrap();
+        let saved = cfg.pill_positions.iter().rev().copied().chain(cfg.pill_x.zip(cfg.pill_y))
+            .find(|&(x, y)| MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) == monitor);
+        drop(cfg);
+        let work = info.rcWork;
+        let (x, y) = saved.unwrap_or(((work.left + work.right - w) / 2, work.bottom - h - margin));
+        let x = x.clamp(work.left, (work.right - w).max(work.left));
+        let y = y.clamp(work.top, (work.bottom - h).max(work.top));
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    }
+}
+
+unsafe fn compact_size(hwnd: HWND, monitor: HMONITOR) -> (i32, i32, i32) {
+    let (mut x, mut y) = (96, 96);
+    if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_err() {
+        x = GetDpiForWindow(hwnd).max(96);
+        y = x;
+    }
+    ((148 * x / 96) as i32, (32 * y / 96) as i32, (24 * y / 96) as i32)
+}
+
 fn show_pill(app: &tauri::AppHandle) {
     if let Some(pill) = app.get_webview_window("pill") {
         if let Ok(raw) = pill.hwnd() {
@@ -882,6 +1022,14 @@ async fn process_dictation(app: tauri::AppHandle, mut dictation: Dictation, retr
     // preserves whichever stage was last reached, without an automatic resend.
     match transcriber::transcribe(&mut dictation.input, &key, &dictation.language).await {
         Ok(text) => {
+            if dictation.onboarding_preview {
+                let _ = app.emit_to("splash", "onboarding_transcript", &text);
+                let _ = app.emit_to("pill", "transcript_meta", serde_json::json!({
+                    "word_count": text.split_whitespace().count(), "copied_only": false
+                }));
+                state.hotkey_mgr.finish();
+                return;
+            }
             let can_auto_paste = settings.auto_paste && !retry;
             let paste_result = paster::paste_text(&text, dictation.paste_target, can_auto_paste);
             let word_count = text.split_whitespace().count();
@@ -1017,7 +1165,6 @@ pub fn run() {
         tray_checks: Mutex::new(Vec::new()),
         compact_pill_pos: Mutex::new(None),
         failed_dictation: Mutex::new(None),
-        is_autostart: is_autostart_launch,
     };
 
     tauri::Builder::default()
@@ -1042,9 +1189,10 @@ pub fn run() {
                 let _ = main_win.hide();
             }
 
-            // Present Splash Screen centered on application launch
             if !is_autostart_launch {
-                if let Some(splash_win) = app.get_webview_window("splash") {
+                if initial_settings.onboarding_completed {
+                    bring_main_window_to_front(&handle);
+                } else if let Some(splash_win) = app.get_webview_window("splash") {
                     show_splash_window(&splash_win);
                 }
             }
@@ -1184,6 +1332,10 @@ pub fn run() {
                     let app_state = handle_worker.state::<AppState>();
                     match event {
                         HotkeyEvent::StartCandidate(paste_target) => {
+                            let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+                            let onboarding_preview = handle_worker.get_webview_window("splash")
+                                .and_then(|win| win.hwnd().ok()).is_some_and(|raw| raw.0 as isize == foreground);
+                            place_pill_for_session(&handle_worker, paste_target);
                             // Do not overwrite the recoverable clip or hit the provider again
                             // while its Retry-After window is still active.
                             let cooldown_event = app_state
@@ -1209,7 +1361,7 @@ pub fn run() {
                                         .and_then(|t| tracker_worker.resolve_app_for_hwnd_checked(t.window()))
                                         .unwrap_or_else(fallback_app_info);
                                     let _ = handle_worker.emit("dictation_target", &target);
-                                    captured_app = Some((target, paste_target, prefs.language));
+                                    captured_app = Some((target, paste_target, prefs.language, onboarding_preview));
                                 }
                                 Err(e) => {
                                     captured_app = None;
@@ -1237,7 +1389,7 @@ pub fn run() {
                             app_state.hotkey_mgr.finish();
                         }
                         HotkeyEvent::Stop => {
-                            let Some((target, paste_target, language)) = captured_app.take() else {
+                            let Some((target, paste_target, language, onboarding_preview)) = captured_app.take() else {
                                 app_state.hotkey_mgr.finish();
                                 continue;
                             };
@@ -1260,6 +1412,7 @@ pub fn run() {
                                 language,
                                 target,
                                 paste_target,
+                                onboarding_preview,
                                 duration: app_state.recorder.get_last_duration(),
                             };
                             rt.spawn(process_dictation(handle_worker.clone(), dictation, false));
@@ -1301,13 +1454,14 @@ pub fn run() {
             can_configure_autostart,
             set_autostart_enabled,
             reset_pill_position,
-            save_pill_position,
+            pill_pointer,
             start_pill_drag,
             open_settings_window,
             open_api_key_settings,
-            is_autostart_boot,
-            splash_open_settings,
-            splash_continue_background,
+            open_onboarding,
+            finish_onboarding,
+            onboarding_mic_access,
+            save_onboarding_options,
             minimize_window,
             toggle_maximize_window,
             close_window,

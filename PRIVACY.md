@@ -56,7 +56,7 @@ The complete hook implementation is open source and auditable in [`src-tauri/src
 
 ## 5. Website Privacy
 
-The Spitit project website (`https://spitit.in`) is a static website:
+The Spitit project website (`https://vikas-rereal.github.io/Spitit/`) is a static website:
 - **No Cookies**: The website sets zero tracking cookies and uses no session trackers.
 - **No Third-Party Analytics**: No Google Analytics, Meta Pixel, or ad tracking scripts are loaded.
 - **Self-Hosted Assets**: Fonts and media are loaded locally or from privacy-respecting CDNs without passing personal data.

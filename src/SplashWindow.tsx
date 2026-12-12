@@ -1,385 +1,131 @@
-import { version as appVersion } from "../package.json";
-import { useState, useEffect, useRef, Component, ErrorInfo, ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import iconSvg from "./assets/icon.svg";
+import { listen } from "@tauri-apps/api/event";
+import { version } from "../package.json";
+import { GROQ_KEYS_URL, PRIVACY_URL } from "./projectLinks";
+import icon from "./assets/icon.svg";
 import "./SplashWindow.css";
 
-interface UserSettings {
-  hotkey_preset?: number | string;
-  hold_hotkey?: string;
-  toggle_hotkey?: string;
-  hotkey_combo?: string;
-  mode?: string;
-  language?: string;
-}
-
-/**
- * Safely resolves the active hotkey keycaps without ever throwing.
- * Handles numeric preset IDs (0..5), legacy strings, or custom combos.
- */
-function getHotkeyKeycaps(settings: UserSettings | null): string[] {
-  if (!settings) {
-    return ["Alt", "Shift"];
-  }
-
-  // 1. Numeric Hotkey Preset IDs (matching App.tsx HOTKEY_PRESETS):
-  // 0: Alt + Space
-  // 1: Alt + Left Shift (Spitit Classic default)
-  // 2: Ctrl + Shift
-  // 3: Right Alt
-  // 4: Ctrl + Alt + Space
-  // 5: Ctrl + Space
-  const presetNum =
-    typeof settings.hotkey_preset === "number"
-      ? settings.hotkey_preset
-      : typeof settings.hotkey_preset === "string" && !isNaN(Number(settings.hotkey_preset))
-        ? Number(settings.hotkey_preset)
-        : null;
-
-  if (presetNum !== null) {
-    switch (presetNum) {
-      case 0:
-        return ["Alt", "Space"];
-      case 1:
-        return ["Alt", "Shift"];
-      case 2:
-        return ["Ctrl", "Shift"];
-      case 3:
-        return ["Right Alt"];
-      case 4:
-        return ["Ctrl", "Alt", "Space"];
-      case 5:
-        return ["Ctrl", "Space"];
-      default:
-        return ["Alt", "Shift"];
-    }
-  }
-
-  // 2. String representation fallback (hold_hotkey or hotkey_combo)
-  const raw = String(settings.hold_hotkey || settings.hotkey_combo || "").trim();
-  if (raw) {
-    const lower = raw.toLowerCase();
-    if (lower.includes("space") && lower.includes("ctrl") && lower.includes("alt")) {
-      return ["Ctrl", "Alt", "Space"];
-    }
-    if (lower.includes("space") && lower.includes("alt")) {
-      return ["Alt", "Space"];
-    }
-    if (lower.includes("space") && lower.includes("ctrl")) {
-      return ["Ctrl", "Space"];
-    }
-    if (lower.includes("ralt") || lower.includes("right alt")) {
-      return ["Right Alt"];
-    }
-    if (lower.includes("ctrl") && lower.includes("shift")) {
-      return ["Ctrl", "Shift"];
-    }
-    if (lower.includes("alt") && lower.includes("shift")) {
-      return ["Alt", "Shift"];
-    }
-    const parts = raw.split(/[+_]/).map((k) => k.trim()).filter(Boolean);
-    if (parts.length > 0) return parts;
-  }
-
-  return ["Alt", "Shift"];
-}
-
-interface ErrorBoundaryProps {
-  children: ReactNode;
-}
-
-interface ErrorBoundaryState {
-  hasError: boolean;
-}
-
-class SplashErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  constructor(props: ErrorBoundaryProps) {
-    super(props);
-    this.state = { hasError: false };
-  }
-
-  static getDerivedStateFromError(): ErrorBoundaryState {
-    return { hasError: true };
-  }
-
-  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    console.error("SplashWindow uncaught error:", error, errorInfo);
-  }
-
-  render() {
-    if (this.state.hasError) {
-      return (
-        <div className="splash-container">
-          <div className="splash-card">
-            <div className="splash-drag-area" data-tauri-drag-region>
-              <img
-                src="/icon.svg"
-                alt="Spitit"
-                className="splash-logo-svg"
-                data-tauri-drag-region
-              />
-              <div className="splash-title-row" data-tauri-drag-region>
-                <span className="splash-app-name" data-tauri-drag-region>
-                  Spitit
-                </span>
-                <span className="splash-version-badge" data-tauri-drag-region>
-                  v{appVersion}
-                </span>
-              </div>
-              <div className="splash-tagline" data-tauri-drag-region>
-                Instant AI Voice Dictation
-              </div>
-            </div>
-
-            <div className="splash-actions" style={{ marginTop: "auto" }}>
-              <button
-                className="splash-btn splash-btn-primary"
-                onClick={() => invoke("splash_continue_background").catch(() => {})}
-              >
-                <span>Continue in Background</span>
-              </button>
-              <button
-                className="splash-btn splash-btn-secondary"
-                onClick={() => invoke("splash_open_settings").catch(() => {})}
-              >
-                <span>Open Settings</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    return this.props.children;
-  }
-}
-
-function SplashContent() {
-  const [settings, setSettings] = useState<UserSettings | null>(null);
-  const [isAutostart, setIsAutostart] = useState(false);
-  const [countdown, setCountdown] = useState(4);
-  const [progress, setProgress] = useState(100);
-  const [isClosing, setIsClosing] = useState(false);
-  const [paused, setPaused] = useState(false);
-  const [imgSrc, setImgSrc] = useState<string>(iconSvg || "/icon.svg");
-
-  const timerRef = useRef<number | null>(null);
-  const startTimeRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    // 1. Fetch user settings for hotkey hint
-    invoke<UserSettings>("get_all_settings")
-      .then((s) => {
-        if (s) setSettings(s);
-      })
-      .catch(() => {});
-
-    // 2. Check if this is an autostart boot launch
-    invoke<boolean>("is_autostart_boot")
-      .then((autostart) => {
-        setIsAutostart(autostart);
-      })
-      .catch(() => {});
-
-    // 3. Global keyboard shortcuts: Enter / Space / Esc = Continue, S / O = Settings
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" || e.key === "Enter") {
-        handleContinueBackground();
-      } else if (e.key.toLowerCase() === "s" || e.key.toLowerCase() === "o") {
-        handleOpenSettings();
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-      if (timerRef.current) clearInterval(timerRef.current);
-    };
-  }, []);
-
-  // Handle Autostart countdown timer (4 seconds)
-  useEffect(() => {
-    if (!isAutostart || paused) {
-      if (timerRef.current) clearInterval(timerRef.current);
-      return;
-    }
-
-    const durationMs = 4000;
-    startTimeRef.current = Date.now();
-
-    timerRef.current = window.setInterval(() => {
-      if (!startTimeRef.current) return;
-      const elapsed = Date.now() - startTimeRef.current;
-      const remaining = Math.max(0, durationMs - elapsed);
-      const remainingSecs = Math.ceil(remaining / 1000);
-
-      setCountdown(remainingSecs);
-      setProgress((remaining / durationMs) * 100);
-
-      if (remaining <= 0) {
-        if (timerRef.current) clearInterval(timerRef.current);
-        handleContinueBackground();
-      }
-    }, 50);
-
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-    };
-  }, [isAutostart, paused]);
-
-  const handleOpenSettings = async () => {
-    if (isClosing) return;
-    setIsClosing(true);
-    setPaused(true);
-    try {
-      await invoke("splash_open_settings");
-    } catch {
-      await invoke("open_settings_window").catch(() => {});
-    }
-  };
-
-  const handleContinueBackground = async () => {
-    if (isClosing) return;
-    setIsClosing(true);
-    setPaused(true);
-    try {
-      await invoke("splash_continue_background");
-    } catch {
-      await invoke("close_window").catch(() => {});
-    }
-  };
-
-  const keycaps = getHotkeyKeycaps(settings);
-
-  return (
-    <div className="splash-container">
-      <div
-        className={`splash-card ${isClosing ? "closing" : ""}`}
-        onMouseEnter={() => setPaused(true)}
-      >
-        <div className="splash-ambient-flare" />
-
-        {/* Draggable Header & Logo Area */}
-        <div className="splash-drag-area" data-tauri-drag-region>
-          <div className="splash-logo-wrapper" data-tauri-drag-region>
-            <div className="splash-logo-glow" />
-            <img
-              src={imgSrc}
-              onError={() => setImgSrc("/icon.svg")}
-              alt="Spitit"
-              className="splash-logo-svg"
-              draggable={false}
-              data-tauri-drag-region
-            />
-          </div>
-
-          {/* Soundwave equalizer bars animation */}
-          <div className="splash-soundwave" data-tauri-drag-region>
-            <div className="splash-wave-bar" />
-            <div className="splash-wave-bar" />
-            <div className="splash-wave-bar" />
-            <div className="splash-wave-bar" />
-            <div className="splash-wave-bar" />
-            <div className="splash-wave-bar" />
-            <div className="splash-wave-bar" />
-          </div>
-
-          {/* Brand Title */}
-          <div className="splash-title-row" data-tauri-drag-region>
-            <span className="splash-app-name" data-tauri-drag-region>
-              Spitit
-            </span>
-            <span className="splash-version-badge" data-tauri-drag-region>
-              v{appVersion}
-            </span>
-          </div>
-
-          <div className="splash-tagline" data-tauri-drag-region>
-            Hold it, press it, spit it. Instant AI Voice Dictation.
-          </div>
-        </div>
-
-        {/* Hotkey & Active Status Pill */}
-        <div className="splash-status-card" data-tauri-drag-region>
-          <div className="splash-status-left" data-tauri-drag-region>
-            <div className="splash-status-dot-ping" />
-            <span className="splash-status-text">Ready in background</span>
-          </div>
-          <div className="splash-hotkey-pill">
-            {keycaps.map((k, idx) => (
-              <span key={idx} style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
-                <kbd className="splash-kbd">{k}</kbd>
-                {idx < keycaps.length - 1 && <span className="splash-kbd-plus">+</span>}
-              </span>
-            ))}
-          </div>
-        </div>
-
-        {/* Autostart Countdown Banner (When launched during Windows startup) */}
-        {isAutostart && (
-          <div className="splash-autostart-banner">
-            <div className="splash-autostart-header">
-              <span className="splash-autostart-label">Windows Startup</span>
-              <span className="splash-autostart-seconds">
-                {paused ? "Paused" : `Continuing in ${countdown}s`}
-              </span>
-            </div>
-            <div className="splash-progress-track">
-              <div
-                className="splash-progress-fill"
-                style={{ width: `${progress}%` }}
-              />
-            </div>
-          </div>
-        )}
-
-        {/* Action Buttons */}
-        <div className="splash-actions">
-          {/* Primary Action: Continue in Background */}
-          <button
-            className="splash-btn splash-btn-primary"
-            onClick={handleContinueBackground}
-            title="Keep Spitit running in background (Hotkeys active)"
-          >
-            <span className="splash-btn-icon">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M5 12h14M12 5l7 7-7 7" />
-              </svg>
-            </span>
-            <span>Continue in Background</span>
-            <kbd className="splash-btn-kbd">Enter</kbd>
-          </button>
-
-          {/* Secondary Action: Open Settings */}
-          <button
-            className="splash-btn splash-btn-secondary"
-            onClick={handleOpenSettings}
-            title="Open Spitit Settings & Dashboard"
-          >
-            <span className="splash-btn-icon">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
-                <circle cx="12" cy="12" r="3" />
-              </svg>
-            </span>
-            <span>Open Settings</span>
-            <kbd className="splash-btn-kbd">S</kbd>
-          </button>
-        </div>
-
-        {/* Footer Hint */}
-        <div className="splash-footer" data-tauri-drag-region>
-          Always accessible from your Windows System Tray
-        </div>
-      </div>
-    </div>
-  );
-}
+type Settings = { microphone_device: string; mode: "hold" | "toggle"; hotkey_preset: number };
+type Shortcut = { id: number; name: string; keys_label: string };
+const steps = ["Groq key", "Microphone", "Try dictation"];
+const getMessage = (err: unknown) => String(err).replace(/^ERR_[A-Z_]+:\s*/, "");
 
 export default function SplashWindow() {
-  return (
-    <SplashErrorBoundary>
-      <SplashContent />
-    </SplashErrorBoundary>
-  );
+  const [step, setStep] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [key, setKey] = useState("");
+  const [hasKey, setHasKey] = useState(false);
+  const [mic, setMic] = useState("Built-in mic (preferred)");
+  const [mics, setMics] = useState<string[]>([]);
+  const [micNotice, setMicNotice] = useState("");
+  const [mode, setMode] = useState<Settings["mode"]>("hold");
+  const [shortcut, setShortcut] = useState(1);
+  const [shortcuts, setShortcuts] = useState<Shortcut[]>([]);
+  const [message, setMessage] = useState("");
+  const [preview, setPreview] = useState("");
+  const [trying, setTrying] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const sample = useRef<HTMLTextAreaElement>(null);
+
+  const refreshMic = async () => {
+    setMicNotice("");
+    const [access, inputs] = await Promise.allSettled([
+      invoke("onboarding_mic_access"), invoke<{ name: string }[]>("list_mics"),
+    ]);
+    if (inputs.status === "fulfilled") setMics(inputs.value.map(({ name }) => name));
+    if (access.status === "rejected") setMicNotice(getMessage(access.reason));
+    else if (inputs.status !== "fulfilled" || inputs.value.length === 0) setMicNotice("Windows did not list an input. Connect a microphone or check Sound settings.");
+    else setMicNotice("Windows lists a microphone. The practice step will check that it can record.");
+  };
+
+  useEffect(() => {
+    const load = () => {
+      setStep(0); setMessage(""); setKey(""); setPreview(""); setTrying(false);
+      invoke<boolean>("has_api_key").then(setHasKey).catch(() => {});
+      invoke<Settings>("get_all_settings").then((s) => { setMic(s.microphone_device); setMode(s.mode); setShortcut(s.hotkey_preset); }).catch(() => {});
+      invoke<Shortcut[]>("get_hotkey_presets").then(setShortcuts).catch(() => {});
+    };
+    load();
+    const restart = listen("onboarding_opened", load);
+    const transcript = listen<string>("onboarding_transcript", ({ payload }) => { setPreview(payload); setMessage(""); setTrying(false); });
+    const state = listen<string>("recording_state", ({ payload }) => {
+      if (payload === "recording") setTrying(true);
+      else if (payload === "cancelled" || payload.startsWith("error:")) setTrying(false);
+    });
+    return () => { for (const sub of [restart, transcript, state]) sub.then((off) => off()).catch(() => {}); };
+  }, []);
+  useEffect(() => { heading.current?.focus(); if (step === 1) void refreshMic(); }, [step]);
+  useEffect(() => {
+    if (step !== 1) return;
+    const onFocus = () => void refreshMic();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [step]);
+
+  const task = async (job: () => Promise<void>) => {
+    setBusy(true); setMessage("");
+    try { await job(); } catch (err) { setMessage(getMessage(err)); }
+    finally { setBusy(false); }
+  };
+  const open = (uri: string) => void invoke("open_windows_settings", { uri }).catch((err) => setMessage(getMessage(err)));
+  const finish = () => void task(() => invoke("finish_onboarding"));
+  const saveOptions = () => invoke<void>("save_onboarding_options", { microphone: mic, mode, hotkeyPreset: shortcut });
+  const next = () => void task(async () => {
+    if (step === 0) {
+      if (key.trim()) {
+        await invoke("test_api_key", { apiKey: key.trim() });
+        await invoke("save_api_key", { apiKey: key.trim() });
+        setHasKey(true); setKey("");
+      }
+      setStep(1);
+    } else if (step === 1) {
+      await saveOptions(); setStep(2);
+    }
+  });
+  const selectShortcut = (newMode: Settings["mode"], newShortcut: number) => void task(async () => {
+    await invoke("save_onboarding_options", { microphone: mic, mode: newMode, hotkeyPreset: newShortcut });
+    setMode(newMode); setShortcut(newShortcut);
+  });
+  const shortcutLabel = shortcuts.find((item) => item.id === shortcut)?.keys_label ?? "Left Alt + Left Shift";
+
+  return <main className="onboard-shell">
+    <header className="onboard-brand"><img src={icon} alt="" /> <strong>Spitit</strong><span>v{version}</span></header>
+    <ol className="onboard-steps" aria-label="Setup progress">{steps.map((name, i) => <li key={name} aria-current={i === step ? "step" : undefined} className={i < step ? "complete" : ""}><span>{i < step ? "✓" : i + 1}</span>{name}</li>)}</ol>
+    <section className="onboard-content" aria-busy={busy}>
+      {step === 0 && <>
+        <p className="onboard-kicker">WELCOME TO SPITIT</p><h1 ref={heading} tabIndex={-1}>Speak. See it typed.</h1>
+        <p>Hold or tap your shortcut to dictate into the app you’re already using. Connect a Groq key to get started.</p>
+        <div className="onboard-note">When you submit a recording, audio goes directly to Groq. Formatting and language conversion may also send the transcript. New installs don’t save local history by default. <button className="onboard-link" onClick={() => open(PRIVACY_URL)}>Privacy policy ↗</button></div>
+        <label htmlFor="setup-key">Groq API key</label>
+        <input id="setup-key" type="password" autoComplete="off" spellCheck={false} value={key} onChange={(e) => setKey(e.target.value)} placeholder={hasKey ? "A key is already saved" : "gsk_…"} />
+        <button className="onboard-link" onClick={() => open(GROQ_KEYS_URL)}>Get a Groq key ↗</button>
+      </>}
+      {step === 1 && <>
+        <p className="onboard-kicker">YOUR INPUT</p><h1 ref={heading} tabIndex={-1}>Set up your microphone.</h1>
+        <p>The microphone activates when you start a dictation, not while Spitit sits in the tray.</p>
+        <label htmlFor="setup-mic">Microphone</label>
+        <select id="setup-mic" value={mic} onChange={(e) => setMic(e.target.value)}>
+          {[...new Set(["Built-in mic (preferred)", "System default", ...mics, mic])].map((name) => <option key={name}>{name}</option>)}
+        </select>
+        <div className="onboard-note" role="status">{micNotice || "Checking Windows settings…"}</div>
+        <div className="onboard-controls"><button onClick={() => open("ms-settings:privacy-microphone")}>Windows mic privacy ↗</button><button onClick={() => void refreshMic()}>Check again</button></div>
+      </>}
+      {step === 2 && <>
+        <p className="onboard-kicker">FIRST DICTATION</p><h1 ref={heading} tabIndex={-1}>Try a short sentence.</h1>
+        <label htmlFor="setup-shortcut">Shortcut</label>
+        <select id="setup-shortcut" value={shortcut} disabled={busy || trying} onChange={(e) => selectShortcut(mode, Number(e.target.value))}>{shortcuts.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
+        <div className="onboard-controls" role="group" aria-label="Shortcut behavior">{(["hold", "toggle"] as const).map((value) => <button key={value} aria-pressed={value === mode} disabled={busy || trying} onClick={() => selectShortcut(value, shortcut)}>{value === "hold" ? "Hold to talk" : "Press to toggle"}</button>)}</div>
+        <p>{mode === "hold" ? "Hold" : "Press"} <kbd>{shortcutLabel}</kbd>, say “This is my first Spitit dictation,” then {mode === "hold" ? "release the shortcut" : "press it again"}.</p>
+        <label htmlFor="setup-preview">Practice result</label>
+        <textarea id="setup-preview" ref={sample} readOnly value={preview} placeholder={trying ? "Waiting for your practice result…" : "Your words will appear here."} />
+        <small>This preview goes through Groq, but doesn’t paste into another app, change your clipboard, or save local history.</small>
+      </>}
+      {message && <p className="onboard-error" role="alert">{message}</p>}
+    </section>
+    <footer className="onboard-footer">
+      {step > 0 ? <button disabled={busy || trying} onClick={() => { setMessage(""); setStep(step - 1); }}>Back</button> : <button disabled={busy} onClick={finish}>Set up later</button>}
+      <button className="onboard-primary" disabled={busy || trying || (step === 0 && !hasKey && !key.trim())} onClick={step === 2 ? finish : next}>{busy ? "Working…" : step === 0 ? (key.trim() ? "Verify & continue" : "Continue") : step === 1 ? "Continue" : "Open Spitit"}</button>
+    </footer>
+  </main>;
 }

@@ -16,7 +16,7 @@ Replace the existing `README.md` in the `REREAL-Spitit` repository with the foll
 > Spitit has been completely rewritten for Windows from scratch as **Spitit v3** using **Tauri 2, Rust, and React 19** with sub-35 MB idle RAM and instant Win32 performance.
 >
 > 🚀 **Official New Repository:** [https://github.com/VIKAS-REREAL/Spitit](https://github.com/VIKAS-REREAL/Spitit)  
-> 🌐 **Official Website & Downloads:** [https://spitit.in](https://spitit.in)
+> 🌐 **Official Website & Downloads:** [https://vikas-rereal.github.io/Spitit/](https://vikas-rereal.github.io/Spitit/)
 
 ---
 
@@ -55,7 +55,7 @@ Once the README is committed to `main` on `REREAL-Spitit`:
 1. Navigate to: `https://github.com/VIKAS-REREAL/REREAL-Spitit/settings`
 2. Under **General** -> **Repository name / Description**:
    - Description: `[Archived] Legacy Python implementation of Spitit. Superseded by v3 in VIKAS-REREAL/Spitit`
-   - Website URL: `https://spitit.in`
+   - Website URL: `https://vikas-rereal.github.io/Spitit/`
    - Topics: `archived`, `python`, `whisper`, `dictation`, `legacy`
 3. Scroll down to the **Danger Zone** at the bottom of the Settings page.
 4. Click **Archive this repository**.
