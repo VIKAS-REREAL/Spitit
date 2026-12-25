@@ -13,10 +13,6 @@
   to { --beam-angle: 360deg; }
 }
 
-@keyframes spin {
-  to { transform: rotate(360deg); }
-}
-
 @keyframes dot-pulse {
   0%, 100% { transform: scale(0.95); opacity: 0.8; }
   50%       { transform: scale(1.2);  opacity: 1; }
@@ -223,17 +219,6 @@
   z-index: 1;
 }
 
-/* ── Processing spinner ───────────────────────────────────────── */
-.pill-spinner {
-  width: 11px;
-  height: 11px;
-  border: 1.5px solid rgba(255, 255, 255, 0.15);
-  border-top-color: #FFD505;
-  border-radius: 50%;
-  animation: spin 0.7s linear infinite;
-  flex-shrink: 0;
-}
-
 .pill-status-label {
   font-size: 11px;
   font-weight: 500;
@@ -359,4 +344,27 @@
 @media (prefers-reduced-motion: reduce) {
   .pill-capsule, .pill-capsule.error { animation: none; }
   .pill-cancel-slot { transition: none; }
+}
+
+/* Keep the recording footprint small; animate state changes inside it. */
+.pill-capsule { --pill-accent: #ffd505; }
+.pill-capsule.processing {
+  width: 134px;
+  border-color: #ffd50573;
+  background: linear-gradient(115deg, #211d10, #0e0e11 65%);
+  cursor: default;
+}
+.pill-progress, .pill-complete { animation: pill-content-in 200ms cubic-bezier(.2,.8,.2,1) both; }
+.pill-progress .pill-status-label { color: #fff4c5; animation: pill-content-in 170ms ease-out both; }
+.pill-progress-bars { display: flex; align-items: center; gap: 2px; height: 13px; flex: none; }
+.pill-progress-bars i { width: 2px; height: 11px; border-radius: 4px; background: var(--pill-accent); animation: pill-progress-wave 1s ease-in-out infinite alternate; }
+.pill-progress-bars i:nth-child(2) { animation-delay: 140ms; }
+.pill-progress-bars i:nth-child(3) { animation-delay: 280ms; }
+.pill-complete polyline { stroke-dasharray: 22; animation: pill-check-in 220ms ease-out both; }
+@keyframes pill-content-in { from { opacity: .48; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes pill-progress-wave { 0%, 20% { transform: scaleY(.34); opacity: .55; } 75%, 100% { transform: scaleY(1); opacity: 1; } }
+@keyframes pill-check-in { from { stroke-dashoffset: 22; } to { stroke-dashoffset: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .pill-capsule, .pill-progress, .pill-progress .pill-status-label, .pill-complete, .pill-complete polyline, .pill-progress-bars i, .pill-timer { animation: none; }
+  .pill-capsule, .pill-wave-bar { transition: none; }
 }

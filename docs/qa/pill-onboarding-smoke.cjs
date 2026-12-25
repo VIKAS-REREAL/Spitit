@@ -60,6 +60,14 @@ async function verifyPill() {
     assert.equal(t.calls.filter(([c]) => c === 'start_pill_drag').length, 1);
     assert.ok(t.calls.some(([c]) => c === 'cancel_recording'));
 
+    t.emit('recording_state', 'processing'); await settle();
+    assert.match(d.body.textContent, /Transcribing/);
+    await new Promise((resolve) => setTimeout(resolve, 3600));
+    assert.match(d.body.textContent, /Still working/);
+    assert.ok(!t.calls.some(([c]) => c === 'hide_pill_window'));
+    t.emit('transcript_meta', {word_count: 3, copied_only: false}); await settle();
+    assert.match(d.body.textContent, /3 words/);
+
     t.emit('recording_state', 'error:ERR_MIC_PRIVACY_GLOBAL: Microphone off'); await settle();
     assert.match(d.body.textContent, /Microphone access is off/);
     assert.ok(t.buttons().includes('Open settings'));

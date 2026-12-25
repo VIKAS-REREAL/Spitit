@@ -298,6 +298,10 @@ impl HotkeyManager {
         }
     }
 
+    pub(crate) fn is_busy(&self) -> bool {
+        HOOK_STATE.lock().unwrap().as_ref().is_some_and(|s| s.engine_state != EngineState::Idle)
+    }
+
     pub fn finish(&self) {
         if let Some(s) = HOOK_STATE.lock().unwrap().as_mut() {
             finish_session(s);

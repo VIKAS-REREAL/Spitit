@@ -85,7 +85,7 @@ export default function PillWindow() {
       } catch { return; }
       if (!stopped) timer = setTimeout(sample, 32);
     };
-    invoke("set_pill_layout", { expanded: state === "error", passThrough: state === "processing" })
+    invoke("set_pill_layout", { expanded: state === "error" })
       .then(() => { if (!stopped && state === "error") void sample(); }).catch(() => {});
     return () => { stopped = true; clearTimeout(timer); };
   }, [state, errorRevision]);
@@ -167,6 +167,7 @@ export default function PillWindow() {
     };
 
     const unlistenState = listen<string>("recording_state", ({ payload: s }) => {
+      if (!/^(recording|processing|cancelled|error:.*)$/.test(s)) return;
       clearTimeout(hideTimer.current);
       setRetryAt(null);
       setCountdownRemaining(null);

@@ -32,7 +32,7 @@ When you press your dictation hotkey and speak:
 
 ## 3. What Stays Strictly on Your Computer
 
-1. **Groq API Key**: Encrypted with Windows DPAPI for your Windows user in the app data directory (`Spitit/api_key.enc`). The saved value is not returned to the dashboard.
+1. **Groq API Key**: Encrypted with Windows DPAPI for your Windows user in the app data directory (`Spitit/api_key.enc`). The saved value is not loaded automatically. Selecting Show in the focused API Key settings reveals it temporarily in the input, and it is cleared from the view after 15 seconds or when Settings loses focus.
 2. **Text History**: If enabled in Settings, past transcriptions are saved locally in an embedded SQLite database (`%LOCALAPPDATA%\Spitit\spitit.db (or redirected app data for MSIX)`). You can disable history at any time; when disabled, Spitit does not write new transcript history to disk. Windows may independently retain or sync text through Clipboard History.
 3. **Usage Statistics**: Word counts, dictation duration (seconds), and calculated WPM are logged locally in SQLite to display your personal productivity dashboard.
 4. **Foreground Window Metadata**: Spitit queries the active window title and process icon (`GetForegroundWindow` / `GetWindowThreadProcessId`) solely to display the current application icon inside the status pill and track per-app usage stats locally. **Spitit does not read window content, document text, or background processes.**

@@ -52,6 +52,13 @@ export const Pill: React.FC<PillProps> = ({
   onDismiss,
 }) => {
   const [durationSec, setDurationSec] = useState(0);
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (state !== "processing") return;
+    const timer = setTimeout(() => setSlow(true), 3500);
+    return () => clearTimeout(timer);
+  }, [state]);
   const [presetOpen, setPresetOpen] = useState(false);
   useEffect(() => { setPresetOpen(false); }, [state, errorMessage]);
 
@@ -153,15 +160,15 @@ export const Pill: React.FC<PillProps> = ({
 
         {/* State 3: Processing / Transcribing */}
         {state === "processing" && (
-          <div className="pill-center-status">
-            <div className="pill-spinner" />
-            <span className="pill-status-label">Transcribing...</span>
+          <div className="pill-center-status pill-progress" role="status">
+            <span className="pill-progress-bars" aria-hidden="true"><i /><i /><i /></span>
+            <span key={String(slow)} className="pill-status-label">{slow ? "Still working…" : "Transcribing…"}</span>
           </div>
         )}
 
         {/* State 4: Transcription Done (Tick + Word count) */}
         {state === "done" && (
-          <div className="pill-center-status">
+          <div className="pill-center-status pill-complete" role="status">
             <div className="pill-badge-done">
               <svg
                 width="11"

@@ -152,6 +152,32 @@ export default function App() {
   const [startupError, setStartupError] = useState(false);
   const [persistentHistory, setPersistentHistory] = useState(true);
   const [showKey, setShowKey] = useState(false);
+  const [revealedKey, setRevealedKey] = useState("");
+  const [revealingKey, setRevealingKey] = useState(false);
+  const revealRequest = useRef(0);
+  const revealTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const fnTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [fnCheck, setFnCheck] = useState("");
+  const clearKeyReveal = () => {
+    ++revealRequest.current;
+    clearTimeout(revealTimer.current);
+    setRevealedKey("");
+    setShowKey(false);
+    setRevealingKey(false);
+  };
+  useEffect(() => {
+    clearKeyReveal();
+    const onVisibility = () => { if (document.hidden) clearKeyReveal(); };
+    window.addEventListener("blur", clearKeyReveal);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("blur", clearKeyReveal);
+      document.removeEventListener("visibilitychange", onVisibility);
+      clearTimeout(revealTimer.current);
+      clearTimeout(fnTimer.current);
+      ++revealRequest.current;
+    };
+  }, [activeTab]);
   const [keyStatus, setKeyStatus] = useState<string>("");
   const [keyStatusType, setKeyStatusType] = useState<"idle" | "testing" | "success" | "error">("idle");
 
@@ -305,6 +331,27 @@ export default function App() {
     }
   };
 
+  const toggleKeyVisibility = async () => {
+    if (showKey) { clearKeyReveal(); return; }
+    if (apiKey || !hasKey) { setShowKey(true); return; }
+    const request = ++revealRequest.current;
+    setRevealingKey(true);
+    try {
+      const key = await invoke<string>("reveal_saved_api_key");
+      if (request !== revealRequest.current) return;
+      if (!key) throw new Error("No saved key");
+      setRevealedKey(key);
+      setShowKey(true);
+      revealTimer.current = setTimeout(clearKeyReveal, 15000);
+    } catch {
+      if (request !== revealRequest.current) return;
+      setKeyStatusType("error");
+      setKeyStatus("Couldn’t reveal the saved key. Keep Settings focused and try again.");
+    } finally {
+      if (request === revealRequest.current) setRevealingKey(false);
+    }
+  };
+
   const handleTestKey = async () => {
     if (!apiKey.trim() && !hasKey) {
       setKeyStatusType("error");
@@ -329,7 +376,7 @@ export default function App() {
       setKeyStatusType("success");
       setHasKey(true);
       setApiKey("");
-      setShowKey(false);
+      clearKeyReveal();
       setKeyStatus("API key saved with Windows encryption.");
     } catch (err: any) {
       setKeyStatusType("error");
@@ -342,7 +389,7 @@ export default function App() {
       await invoke("save_api_key", { apiKey: "" });
       setHasKey(false);
       setApiKey("");
-      setShowKey(false);
+      clearKeyReveal();
       setKeyStatusType("idle");
       setKeyStatus("Saved Groq key removed.");
     } catch {
@@ -943,6 +990,25 @@ export default function App() {
                 </div>
               </div>
 
+              <div className="win-card">
+                <h3 className="win-card-title">Physical Fn key</h3>
+                <p className="win-card-desc">This is the Fn key beside Windows, not F1–F12. If your keyboard handles Fn internally, Windows may not send a standalone key event.</p>
+                <button className="win-btn-secondary small"
+                  onClick={() => {
+                    clearTimeout(fnTimer.current);
+                    setFnCheck("Press and release just the bottom-row Fn key now.");
+                    fnTimer.current = setTimeout(() => {
+                      setFnCheck("No standalone Fn event reached this check. This does not rule out a manufacturer-specific signal.");
+                    }, 5000);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Fn" || fnCheck !== "Press and release just the bottom-row Fn key now.") return;
+                    clearTimeout(fnTimer.current);
+                    setFnCheck("A standalone Fn event reached Settings. Global shortcut binding is not yet verified for this keyboard.");
+                  }}>Check physical Fn</button>
+                {fnCheck && <p role="status" className="win-card-desc">{fnCheck}</p>}
+              </div>
+
               {/* Sandbox Tester */}
               <div className="win-card">
                 <div className="win-card-header-action">
@@ -1003,19 +1069,21 @@ export default function App() {
                       className="win-input"
                       placeholder={hasKey ? "Key saved · enter a replacement" : "gsk_…"}
                       autoComplete="off" spellCheck={false}
-                      value={apiKey}
+                      value={revealedKey || apiKey}
+                      readOnly={Boolean(revealedKey)}
                       onChange={(e) => setApiKey(e.target.value)}
                     />
                     <button
                       className="win-input-action"
-                      onClick={() => setShowKey(!showKey)}
+                      onClick={() => void toggleKeyVisibility()}
+                      disabled={revealingKey || (!hasKey && !apiKey)}
                       title={showKey ? "Hide key" : "Show key"}
                     >
-                      {showKey ? "Hide" : "Show"}
+                      {revealingKey ? "Opening…" : showKey ? "Hide" : "Show"}
                     </button>
                   </div>
                   <span className="win-hint">
-                    The saved key is encrypted for this Windows user and isn’t read back into the dashboard.
+                    The saved key is encrypted for this Windows user. Show reveals it here for 15 seconds or until Settings loses focus. Hide it to enter a replacement.
                   </span>
                 </div>
 

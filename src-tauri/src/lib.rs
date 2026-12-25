@@ -467,6 +467,16 @@ fn require_main(window: &tauri::WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn reveal_saved_api_key(window: tauri::WebviewWindow, state: tauri::State<AppState>) -> Result<String, String> {
+    require_main(&window)?;
+    if !window.is_focused().unwrap_or(false) {
+        return Err("Focus Settings before revealing your key.".into());
+    }
+    // Only an explicit Settings action calls this; never include the key in an event or settings payload.
+    Ok(state.api_key.lock().unwrap().clone())
+}
+
+#[tauri::command]
 fn save_api_key(window: tauri::WebviewWindow, app: tauri::AppHandle, state: tauri::State<AppState>, api_key: String) -> Result<(), String> {
     if window.label() != "splash" { require_main(&window)?; }
     else if api_key.trim().is_empty() { return Err("Enter a Groq key to save it.".into()); }
@@ -847,11 +857,10 @@ fn reset_stats(state: tauri::State<AppState>) -> Result<(), String> {
 /// Resize only for an expanded error. The compact anchor stays fixed and we grow
 /// upward from it, so an error never spills below the default taskbar position.
 #[tauri::command]
-fn set_pill_layout(app: tauri::AppHandle, expanded: bool, pass_through: bool) {
+fn set_pill_layout(app: tauri::AppHandle, expanded: bool) {
     let Some(win) = app.get_webview_window("pill") else {
         return;
     };
-    let _ = win.set_ignore_cursor_events(pass_through);
     let state = app.state::<AppState>();
     let mut anchor = state.compact_pill_pos.lock().unwrap();
     let Ok(raw) = win.hwnd() else {
@@ -899,12 +908,13 @@ fn set_pill_layout(app: tauri::AppHandle, expanded: bool, pass_through: bool) {
 
 #[tauri::command]
 fn hide_pill_window(app: tauri::AppHandle) -> Result<(), String> {
+    if app.state::<AppState>().hotkey_mgr.is_busy() { return Ok(()); }
     if let Some(win) = app.get_webview_window("pill") {
         // Match the native show path. Tauri's cached visibility can still say hidden.
         let hwnd = HWND(win.hwnd().map_err(|e| e.to_string())?.0 as _);
         unsafe { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
             SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE).map_err(|e| e.to_string())?; }
-        set_pill_layout(app, false, false);
+        set_pill_layout(app, false);
     }
     Ok(())
 }
@@ -981,7 +991,6 @@ fn place_pill_for_session(app: &tauri::AppHandle, target: Option<PasteTarget>) {
     let state = app.state::<AppState>();
     let mut anchor = state.compact_pill_pos.lock().unwrap();
     *anchor = None;
-    let _ = pill.set_ignore_cursor_events(false);
     unsafe {
         let monitor = if let Some(target) = target {
             MonitorFromWindow(target.window(), MONITOR_DEFAULTTONULL)
@@ -1027,6 +1036,14 @@ fn show_pill(app: &tauri::AppHandle) {
             }
         }
     }
+}
+
+fn show_processing_pill(app: &tauri::AppHandle) {
+    // Reassert native visibility before any audio finalization or network request.
+    // Keep the transparent WebView's window styles stable across the transition.
+    set_pill_layout(app.clone(), false);
+    show_pill(app);
+    let _ = app.emit_to("pill", "recording_state", "processing");
 }
 
 async fn process_dictation(app: tauri::AppHandle, mut dictation: Dictation, retry: bool) {
@@ -1424,7 +1441,7 @@ pub fn run() {
                                 continue;
                             };
                             emit_onboarding_state(&handle_worker, onboarding_preview, "processing");
-                            let _ = handle_worker.emit("recording_state", "processing");
+                            show_processing_pill(&handle_worker);
                             let wav = match app_state.recorder.stop() {
                                 Ok(Some(wav)) => wav,
                                 result => {
@@ -1455,8 +1472,7 @@ pub fn run() {
                                 let _ = handle_worker.emit("recording_state", failed.pill_event());
                             } else if let Some(failed) = slot.take() {
                                 drop(slot);
-                                show_pill(&handle_worker);
-                                let _ = handle_worker.emit("recording_state", "processing");
+                                show_processing_pill(&handle_worker);
                                 rt.spawn(process_dictation(
                                     handle_worker.clone(),
                                     failed.dictation,
@@ -1474,6 +1490,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             has_api_key,
+            reveal_saved_api_key,
             save_api_key,
             test_api_key,
             get_all_settings,

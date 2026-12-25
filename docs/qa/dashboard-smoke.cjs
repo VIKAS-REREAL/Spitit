@@ -14,6 +14,7 @@ w.__TAURI_INTERNALS__={
   calls.push([name,args]);
   switch(name){
    case 'has_api_key':return Boolean(stored);
+   case 'reveal_saved_api_key':return stored;
    case 'has_persistent_history':return false;
    case 'can_configure_autostart':return false;
    case 'test_api_key':return 'Connection verified';
@@ -36,7 +37,15 @@ async function main(){
  await click('API Key');
  const input=w.document.querySelector('input[type=password]');
  assert.equal(input.value,'');
- assert.ok(!calls.some(([c])=>c==='get_api_key'));
+ assert.ok(!calls.some(([c])=>c==='reveal_saved_api_key'));
+ await click('Show');
+ assert.equal(input.value,'old');
+ assert.equal(input.readOnly,true);
+ assert.equal(input.type,'text');
+ w.dispatchEvent(new w.Event('blur')); await delay();
+ assert.equal(input.value,'');
+ assert.equal(input.type,'password');
+ assert.equal(input.readOnly,false);
  await click('Test Connection');
  assert.ok(calls.some(([c,a])=>c==='test_api_key'&&a.apiKey===''));
  Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype,'value').set.call(input,key);
@@ -53,6 +62,6 @@ async function main(){
  assert.ok(!text().includes('Always Copy'));
  await click('Privacy policy');
  assert.ok(calls.some(([c,a])=>c==='open_windows_settings'&&a.uri==='https://github.com/VIKAS-REREAL/Spitit/blob/main/PRIVACY.md'));
- console.log('Dashboard smoke passed: no key readback, saved-key test, rejected and successful replacement, deletion, disabled MSIX startup and privacy route');
+ console.log('Dashboard smoke passed: explicit key reveal and blur masking, saved-key test, rejected and successful replacement, deletion, disabled MSIX startup and privacy route');
 }
 main().catch(e=>{console.error(e); process.exitCode=1;}).finally(()=>w.close());
